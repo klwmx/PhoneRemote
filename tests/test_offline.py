@@ -103,7 +103,7 @@ class BackendStubTests(unittest.TestCase):
             "List of devices attached\n"
             "R58M12345AB\tdevice product:a52x model:Galaxy_A52 device:a52x transport_id:1\n"
             "192.168.1.20:5555\tdevice product:demo model:Pixel_7 device:demo transport_id:2\n"
-            "2LP9K00000000001\tunauthorized usb:1-1 transport_id:3\n"
+            "DEMO00000001\tunauthorized usb:1-1 transport_id:3\n"
         )
         b = StubBackend(cfg_set(), [(lambda a: "devices" in a and "-l" in a, out)])
         devs = b.list_devices()
