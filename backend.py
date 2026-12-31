@@ -149,7 +149,7 @@ class AdbBackend:
 
     def enable_wireless(self, serial: str) -> tuple[bool, str]:
         """通过已授权的 USB 设备开启 adb TCP/IP 模式并连接，返回 (是否成功, 手机 IP)。"""
-        port = int(self.cfg.get("wifi_port") or 5555)
+        port = core.safe_int(self.cfg.get("wifi_port"), 5555, 1)
         ip = self.get_phone_ip(serial)
         if not ip:
             self.log("无法从手机读取 WLAN IP：请确认手机已连接 Wi-Fi，或在向导中手动填写手机 IP", "ERROR")
@@ -158,9 +158,15 @@ class AdbBackend:
         if rc != 0 or "restarting" not in (out + err).lower():
             self.log(f"adb tcpip {port} 未成功：请检查 USB 调试授权与「USB 调试（安全设置）」", "ERROR")
             return False, ip
-        time.sleep(1.5)
-        rc, out, err = self.run(["connect", f"{ip}:{port}"], timeout=20)
-        ok = self._connect_ok(out)
+        # adbd 切换监听模式会短暂重启：短间隔重试连接，兼顾慢机型与更快的成功反馈
+        ok = False
+        out = err = ""
+        for _ in range(8):
+            time.sleep(1.0)
+            rc, out, err = self.run(["connect", f"{ip}:{port}"], timeout=20)
+            ok = self._connect_ok(out)
+            if ok:
+                break
         if ok:
             self.cfg["wifi_ip"] = ip
             self.cfg["wifi_port"] = port
@@ -280,8 +286,13 @@ class AdbBackend:
     def clipboard_helper_ready(self, serial: str) -> bool:
         if not (os.path.isfile(self.clip_helper) and os.path.isfile(self.clip_script)):
             return False
-        rc, out, _ = self.run(["-s", serial, "shell", "ls", "/data/local/tmp/clip.jar"], timeout=10, quiet=True)
-        return "clip.jar" in out
+        rc, out, _ = self.run(
+            ["-s", serial, "shell", "ls", "-1", "/data/local/tmp/clip.jar", "/data/local/tmp/clip"],
+            timeout=10, quiet=True)
+        # 错误信息行以 "ls:" 开头；只保留正常输出并同时要求 jar 与脚本两个文件存在
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.strip().startswith("ls:")]
+        found = {os.path.basename(ln.replace("\\", "/")) for ln in lines}
+        return {"clip.jar", "clip"} <= found
 
     def deploy_clipboard_helper(self, serial: str) -> bool:
         self.refresh_tools()

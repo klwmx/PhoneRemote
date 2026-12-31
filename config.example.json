@@ -16,6 +16,7 @@
   "record_on_start": false,
   "watchdog_enabled": true,
   "watchdog_interval": 10,
+  "auto_tcpip_cooldown": 300,
   "auto_relaunch_scrcpy": false,
   "push_target": "/sdcard/Download/",
   "remote_path": "/sdcard/Download/",

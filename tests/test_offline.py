@@ -490,5 +490,133 @@ class SyncToDirTests(unittest.TestCase):
                 mod.sync_dir(src, src)
 
 
+class HardeningTests(unittest.TestCase):
+    def test_safe_int_and_float(self):
+        self.assertEqual(core.safe_int("30", 10, 5), 30)
+        self.assertEqual(core.safe_int("abc", 10, 5), 10)
+        self.assertEqual(core.safe_int(None, 10, 5), 10)
+        self.assertEqual(core.safe_int("", 10, 5), 10)
+        self.assertEqual(core.safe_int(2, 10, 5), 5)
+        self.assertEqual(core.safe_int(True, 10, 5), 10)
+        self.assertEqual(core.safe_float("abc", 2.0), 2.0)
+        self.assertAlmostEqual(core.safe_float("123.5", 0.0), 123.5)
+
+    def test_pid_file_roundtrip_and_reuse_mismatch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "watchdog.pid")
+            core.write_pid_file(p, os.getpid())
+            self.assertEqual(core.pid_file_alive(p), (True, os.getpid()))
+            # 模拟 PID 被无关进程复用：同一 PID 但进程创建时间不匹配
+            if os.name == "nt" and core.process_create_time(os.getpid()) is not None:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(f"{os.getpid()}\n1.000\n")
+                self.assertEqual(core.pid_file_alive(p), (False, 0))
+            # 旧版纯 PID 文件兼容
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            self.assertEqual(core.pid_file_alive(p), (True, os.getpid()))
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("999999\n")
+            self.assertEqual(core.pid_file_alive(p), (False, 0))
+
+    def test_scrcpy_pins_present_and_tampered_zip_rejected(self):
+        import tempfile
+        self.assertTrue(core.SCRCPY_SHA256.get("scrcpy-win64-v5.2.zip"))
+        self.assertTrue(core.SCRCPY_SHA256.get("scrcpy-win32-v5.2.zip"))
+
+        def fake_download(urls, dest, **kw):
+            with open(dest, "wb") as f:
+                f.write(b"not the official zip")
+            return urls[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(core, "TOOLS_DIR", tmp), \
+                 mock.patch.object(core, "_download_to", side_effect=fake_download):
+                with self.assertRaises(core.DownloadError) as cm:
+                    core.download_scrcpy(cfg_set())
+            self.assertIn("SHA256", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(tmp, core.scrcpy_asset_name())))
+
+    def test_clip_helper_pin_rejects_tampered_and_accepts_match(self):
+        import hashlib
+        import tempfile
+        orig_vendor = core.VENDOR_DIR
+        orig_pins = dict(core.ADB_CLIP_SHA256)
+
+        def fake_download(urls, dest, **kw):
+            with open(dest, "wb") as f:
+                f.write(b"payload")
+            return urls[0]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                core.VENDOR_DIR = tmp
+                cfg = cfg_set(tool_dir=tmp, vendor_dir=tmp)
+                with mock.patch.object(core, "_download_to", side_effect=fake_download):
+                    with self.assertRaises(core.DownloadError):
+                        core.download_clip_helper(cfg)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "clip.jar")))
+
+                good = hashlib.sha256(b"payload").hexdigest()
+                core.ADB_CLIP_SHA256 = {"clip.jar": good, "clip": good}
+                with mock.patch.object(core, "_download_to", side_effect=fake_download):
+                    jar, script = core.download_clip_helper(cfg)
+                self.assertTrue(os.path.isfile(jar) and os.path.isfile(script))
+        finally:
+            core.VENDOR_DIR = orig_vendor
+            core.ADB_CLIP_SHA256 = orig_pins
+
+    def test_clipboard_helper_ready_requires_both_files(self):
+        import tempfile
+        b = StubBackend(cfg_set())
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                jar = os.path.join(tmp, "clip.jar")
+                scr = os.path.join(tmp, "clip")
+                open(jar, "wb").close()
+                open(scr, "wb").close()
+                b.clip_helper, b.clip_script = jar, scr
+                with mock.patch.object(b, "run", return_value=(0, "/data/local/tmp/clip.jar\n", "")):
+                    self.assertFalse(b.clipboard_helper_ready("SER"))
+                with mock.patch.object(b, "run",
+                                       return_value=(0, "/data/local/tmp/clip.jar\n/data/local/tmp/clip\n", "")):
+                    self.assertTrue(b.clipboard_helper_ready("SER"))
+                with mock.patch.object(b, "run",
+                                       return_value=(0, "ls: /data/local/tmp/clip: No such file or directory\n"
+                                                        "/data/local/tmp/clip.jar\n", "")):
+                    self.assertFalse(b.clipboard_helper_ready("SER"))
+        finally:
+            b.close()
+
+    def test_enable_wireless_retries_connect_until_ready(self):
+        cfg = cfg_set(wifi_port=5555)
+        attempts = {"n": 0}
+        b = StubBackend(cfg, [
+            (lambda a: "wlan0" in a, (0, "    inet 192.168.1.23/24 scope global wlan0", "")),
+            (lambda a: "tcpip" in a, (0, "restarting in TCP mode port: 5555", "")),
+        ])
+
+        def run_with_retry(args, timeout=30, quiet=False):
+            b.calls.append(list(args))
+            if "connect" in args:
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    return 0, "failed to connect to '192.168.1.23:5555'", ""
+                return 0, "connected to 192.168.1.23:5555", ""
+            for match, resp in b.responses:
+                if match(args):
+                    return resp
+            return 0, "", ""
+
+        b.run = run_with_retry
+        with mock.patch.object(core, "save_config"), mock.patch.object(bk.time, "sleep"):
+            ok, ip = b.enable_wireless("R58M12345AB")
+        b.close()
+        self.assertTrue(ok)
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(cfg["last_wifi_addr"], "192.168.1.23:5555")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -120,9 +120,7 @@ def maybe_relaunch_scrcpy(cfg: dict, serial: str) -> None:
     pid_file = core.SCRCPY_DAEMON_PID_FILE
     if os.path.isfile(pid_file):
         try:
-            with open(pid_file, "r", encoding="utf-8") as f:
-                old_pid = int(f.read().strip())
-            if core.pid_alive(old_pid):
+            if core.pid_file_alive(pid_file)[0]:
                 return
         except Exception:
             pass
@@ -139,8 +137,10 @@ def maybe_relaunch_scrcpy(cfg: dict, serial: str) -> None:
         log(f"自动拉起 scrcpy 失败: {e}", "ERROR")
         return
     core.ensure_log_dirs()
-    with open(pid_file, "w", encoding="utf-8") as f:
-        f.write(str(p.pid))
+    try:
+        core.write_pid_file(pid_file, p.pid)
+    except Exception:
+        pass
     log(f"无线恢复后已自动拉起控制窗口 (pid={p.pid})", "OK")
 
 
@@ -148,8 +148,8 @@ def maybe_relaunch_scrcpy(cfg: dict, serial: str) -> None:
 def try_usb_tcpip_recovery(adb: str, usb: str, ip: str, port: str, cfg: dict,
                            verbose: bool = False) -> bool:
     """手机重启导致 5555 未开启时，通过 USB 补执行 adb tcpip（带持久化冷却防抖）。"""
-    cooldown = int(cfg.get("auto_tcpip_cooldown") or 300)
-    last_ts = float(cfg.get("_last_auto_tcpip_ts") or 0)
+    cooldown = core.safe_int(cfg.get("auto_tcpip_cooldown"), 300, 0)
+    last_ts = core.safe_float(cfg.get("_last_auto_tcpip_ts"), 0.0)
     now = time.time()
     remain = cooldown - (now - last_ts)
     if remain > 0:
@@ -167,11 +167,18 @@ def try_usb_tcpip_recovery(adb: str, usb: str, ip: str, port: str, cfg: dict,
     if rc != 0:
         log(f"USB 激活 tcpip 失败：{(err or out)[:200]}", "WARN")
         return False
-    # adbd 切换监听模式会短暂重启，等待 USB 重新就绪后再连接无线
-    time.sleep(4)
-    fresh_ip = phone_wlan_ip(adb, usb) or ip
+    # adbd 切换监听模式会短暂重启：短间隔重试连接，避免固定长时间等待或慢机型首次连接失败
+    fresh_ip = ip
     cand = f"{fresh_ip}:{port}"
-    if try_connect(adb, cand, cfg):
+    connected = False
+    for _ in range(8):
+        time.sleep(1.0)
+        fresh_ip = phone_wlan_ip(adb, usb) or fresh_ip
+        cand = f"{fresh_ip}:{port}"
+        if try_connect(adb, cand, cfg):
+            connected = True
+            break
+    if connected:
         cfg["wifi_ip"] = fresh_ip
         cfg["wifi_port"] = int(port) if str(port).isdigit() else 5555
         cfg["last_wifi_addr"] = cand
@@ -283,12 +290,11 @@ def main() -> None:
     if running and old_pid != os.getpid():
         log(f"后台守护已在运行 (pid={old_pid})，退出本次启动", "WARN")
         return
-    with open(core.WATCHDOG_PID_FILE, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
+    core.write_pid_file(core.WATCHDOG_PID_FILE)
 
     cfg = core.load_config()
     log(f"后台守护已启动 (pid={os.getpid()}, 目标={target_addr(cfg) or '未设置'}, "
-        f"间隔={max(5, int(cfg.get('watchdog_interval', 10)))}s)", "OK")
+        f"间隔={core.safe_int(cfg.get('watchdog_interval'), 10, 5)}s)", "OK")
     last_state: bool | None = None
     last_fail_log = 0.0
     try:
@@ -310,7 +316,7 @@ def main() -> None:
                     last_fail_log = time.time()
                     log("重连暂未成功：若手机已重启，请插 USB 运行『USB 激活无线』恢复端口", "WARN")
             last_state = ok
-            interval = max(5, int(cfg.get("watchdog_interval", 10) or 10))
+            interval = core.safe_int(cfg.get("watchdog_interval"), 10, 5)
             for _ in range(interval):
                 time.sleep(1)
                 if not core.load_config().get("watchdog_enabled", True):

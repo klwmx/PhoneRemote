@@ -30,7 +30,7 @@ import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 if getattr(sys, "frozen", False):
@@ -53,6 +53,17 @@ SCRCPY_VERSION = "v5.2"
 ADB_CLIP_VERSION = "v0.0.3"
 SCRCPY_REPO = "Genymobile/scrcpy"
 ADB_CLIP_REPO = "polygraphene/adb-clip"
+
+# 内置官方发布资产的 SHA256（取自 GitHub Release asset digest）。
+# 镜像仅用于传输加速，完整性以此固定值为准，避免镜像同时替换安装包与校验文件。
+SCRCPY_SHA256 = {
+    "scrcpy-win64-v5.2.zip": "f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa",
+    "scrcpy-win32-v5.2.zip": "4b2b02cf94ff2d8357bd68def2316c613c68ec0229612bbce76253c246129a56",
+}
+ADB_CLIP_SHA256 = {
+    "clip.jar": "59cb16fabeddcb7a0b5835ce4b8223d4520057334acd2e19b06994342db65fd1",
+    "clip": "07ca1a86c839d27ef34a133e65cd4c055f472c1fce29097b798af8b3281fd861",
+}
 GITHUB_BASES = [
     "https://gh-proxy.com/https://github.com",
     "https://ghproxy.net/https://github.com",
@@ -96,6 +107,32 @@ DEFAULT_CONFIG = {
 
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def safe_int(value, default: int, minimum: int | None = None) -> int:
+    """容错整数读取：非法或空值回退 default，低于 minimum 时钳制到 minimum。"""
+    try:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("invalid int")
+        if isinstance(value, (int, float)):
+            iv = int(value)
+        else:
+            iv = int(str(value).strip())
+    except Exception:
+        iv = int(default)
+    if minimum is not None and iv < minimum:
+        iv = minimum
+    return iv
+
+
+def safe_float(value, default: float) -> float:
+    """容错浮点读取：非法或空值回退 default。"""
+    try:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("invalid float")
+        return float(str(value).strip())
+    except Exception:
+        return float(default)
 
 
 # ---------------------------------------------------------------------------
@@ -452,20 +489,115 @@ def terminate_pid(pid: int) -> bool:
         return False
 
 
-def _read_pid_file(path: str) -> int:
+def process_create_time(pid: int) -> float | None:
+    """返回进程创建时间（Unix 秒）；失败或非 Windows 返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+        kernel32.GetProcessTimes.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+        ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        try:
+            if not kernel32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et),
+                                            ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            ticks = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+            return ticks / 1e7 - 11644473600.0
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def process_image_name(pid: int) -> str:
+    """返回进程映像文件名（如 pythonw.exe）；失败返回空字符串。"""
+    if os.name != "nt":
+        return ""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(len(buf))
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+def write_pid_file(path: str, pid: int | None = None) -> None:
+    """写入 PID 文件：第一行 PID，第二行进程创建时间（用于防 PID 复用误判）。"""
+    pid = os.getpid() if pid is None else int(pid)
+    stamp = process_create_time(pid)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(str(pid) + "\n")
+        f.write(("" if stamp is None else f"{stamp:.3f}") + "\n")
+
+
+def _read_pid_info(path: str) -> tuple[int, float | None]:
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return int(f.read().strip())
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        if not lines:
+            return -1, None
+        pid = int(lines[0])
+        stamp = float(lines[1]) if len(lines) > 1 else None
+        return pid, stamp
     except Exception:
-        return -1
+        return -1, None
+
+
+def _read_pid_file(path: str) -> int:
+    return _read_pid_info(path)[0]
+
+
+# 兼容旧版纯 PID 文件：进程映像在这些名称内才认为是本项目的守护进程
+_PID_IMAGE_ALLOWLIST = {"python.exe", "pythonw.exe", "phoneremote.exe"}
+
+
+def pid_file_alive(path: str) -> tuple[bool, int]:
+    """校验 PID 文件对应进程是否仍存活且身份匹配，避免重启后 PID 复用误判。"""
+    pid, stamp = _read_pid_info(path)
+    if pid <= 0 or not pid_alive(pid):
+        return False, 0
+    if os.name == "nt":
+        if stamp is not None:
+            ct = process_create_time(pid)
+            if ct is None or abs(ct - stamp) > 2.0:
+                return False, 0
+        else:
+            img = process_image_name(pid).lower()
+            if img and img not in _PID_IMAGE_ALLOWLIST:
+                return False, 0
+    return True, pid
 
 
 def watchdog_status() -> tuple[bool, int]:
     """返回 (后台守护是否在运行, PID)。"""
-    pid = _read_pid_file(WATCHDOG_PID_FILE)
-    if pid > 0 and pid_alive(pid):
-        return True, pid
-    return False, 0
+    return pid_file_alive(WATCHDOG_PID_FILE)
 
 
 def start_watchdog() -> tuple[bool, str]:
@@ -624,15 +756,16 @@ def download_scrcpy(cfg: dict, progress_cb=None, log=None, cancel_flag=None) -> 
     zip_path = os.path.join(TOOLS_DIR, asset)
     _download_to(zip_urls, zip_path, progress_cb=progress_cb, log=log, cancel_flag=cancel_flag)
 
-    # 官方校验和（拿不到时仅提示，不阻断）
-    expected = None
-    sums = _fetch_text(sums_urls)
-    if sums:
-        for line in sums.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[-1].lstrip("*") == asset and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-                expected = parts[0].lower()
-                break
+    # 优先使用内置固定校验和（不可被镜像篡改）；未内置的资产才回退到官方 SHA256SUMS
+    expected = SCRCPY_SHA256.get(asset)
+    if not expected:
+        sums = _fetch_text(sums_urls)
+        if sums:
+            for line in sums.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[-1].lstrip("*") == asset and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                    expected = parts[0].lower()
+                    break
     actual = sha256_file(zip_path)
     if expected:
         if actual != expected:
@@ -680,6 +813,17 @@ def download_clip_helper(cfg: dict, progress_cb=None, log=None, cancel_flag=None
         if log:
             log(f"下载剪贴板助手组件: {name}")
         _download_to(urls, dest, progress_cb=progress_cb, log=log, cancel_flag=cancel_flag)
+        expected = ADB_CLIP_SHA256.get(name)
+        if expected:
+            actual = sha256_file(dest)
+            if actual != expected:
+                try:
+                    os.remove(dest)
+                except Exception:
+                    pass
+                raise DownloadError(f"剪贴板助手 {name} SHA256 校验失败：期望 {expected}，实际 {actual}")
+            if log:
+                log(f"剪贴板助手 {name} SHA256 校验通过")
     jar, script = vendor_paths(cfg)
     if not (os.path.isfile(jar) and os.path.isfile(script)):
         # vendor_paths 可能命中自定义目录；确保本次落盘的文件被使用
