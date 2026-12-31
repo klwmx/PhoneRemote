@@ -17,10 +17,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import core  # noqa: E402
-import phone_remote as pr  # noqa: E402
+import backend as bk  # noqa: E402
+import watchdog as wd  # noqa: E402
 
 
-class StubBackend(pr.AdbBackend):
+class StubBackend(bk.AdbBackend):
     """重写 run() 的桩后端：按规则返回预设输出，不执行真实 adb。"""
 
     def __init__(self, cfg, responses=None):
@@ -92,9 +93,9 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(args2[args2.index("--max-fps") + 1], "15")
 
     def test_connect_ok(self):
-        self.assertTrue(pr.AdbBackend._connect_ok("connected to 192.168.1.5:5555"))
-        self.assertFalse(pr.AdbBackend._connect_ok("cannot connect to 192.168.1.5:5555: Connection refused"))
-        self.assertFalse(pr.AdbBackend._connect_ok("failed to connect to '192.168.1.5:5555'"))
+        self.assertTrue(bk.AdbBackend._connect_ok("connected to 192.168.1.5:5555"))
+        self.assertFalse(bk.AdbBackend._connect_ok("cannot connect to 192.168.1.5:5555: Connection refused"))
+        self.assertFalse(bk.AdbBackend._connect_ok("failed to connect to '192.168.1.5:5555'"))
 
 
 class BackendStubTests(unittest.TestCase):
@@ -124,7 +125,7 @@ class BackendStubTests(unittest.TestCase):
             (lambda a: "connect" in a, (0, "connected to 192.168.1.23:5555", "")),
         ])
         with mock.patch.object(core, "save_config"):
-            with mock.patch.object(pr.time, "sleep"):
+            with mock.patch.object(bk.time, "sleep"):
                 ok, ip = b.enable_wireless("R58M12345AB")
         b.close()
         self.assertTrue(ok)
@@ -217,6 +218,138 @@ class RemoteBrowserParsingTests(unittest.TestCase):
         self.assertEqual(posixpath.normpath("/sdcard/Download/"), "/sdcard/Download")
         self.assertEqual(posixpath.join("/sdcard/Download", "a.txt"), "/sdcard/Download/a.txt")
 
+
+class QuickActionAndFolderTests(unittest.TestCase):
+    def test_quick_action_keyevents(self):
+        b = StubBackend(cfg_set())
+        ok_back = b.quick_action("SERIAL", "back")
+        ok_unknown = b.quick_action("SERIAL", "not_a_key")
+        b.close()
+        self.assertTrue(ok_back)
+        self.assertFalse(ok_unknown)
+        flat = [x for call in b.calls for x in call]
+        self.assertIn("input", flat)
+        self.assertIn("4", flat)
+
+    def test_quick_action_rotate_toggles(self):
+        b = StubBackend(cfg_set(), [(lambda a: "get" in a and "user_rotation" in a, (0, "0", ""))])
+        ok = b.quick_action("SERIAL", "rotate")
+        calls = list(b.calls)
+        b.close()
+        self.assertTrue(ok)
+        self.assertTrue(any("user_rotation" in " ".join(c) and c[-1] == "1" for c in calls if "wm" in c))
+
+    def test_create_remote_dir(self):
+        b = StubBackend(cfg_set())
+        ok1 = b.create_remote_dir("SERIAL", "/sdcard/Download", "旅行照片")
+        ok2 = b.create_remote_dir("SERIAL", "/sdcard/", "")
+        ok3 = b.create_remote_dir("SERIAL", "/sdcard/", "a/b")
+        ok4 = b.create_remote_dir("SERIAL", "/sdcard/", "..")
+        b.close()
+        self.assertTrue(ok1)
+        self.assertFalse(ok2 or ok3 or ok4)
+        mkdir_calls = [c for c in b.calls if any("mkdir -p" in x for x in c)]
+        self.assertEqual(len(mkdir_calls), 1)
+
+
+class WatchdogSmartReconnectTests(unittest.TestCase):
+    def test_usb_fallback_updates_ip_when_remembered_fails(self):
+        cfg = cfg_set(last_wifi_addr="192.168.1.5:5555", wifi_ip="192.168.1.5", wifi_port=5555)
+
+        def fake_run_adb(adb, args, timeout=12):
+            if "devices" in args:
+                return 0, "List of devices attached\nUSB-DEV-01\tdevice product:x model:y\n", ""
+            if "wlan0" in args:
+                return 0, "    inet 192.168.1.99/24 brd 192.168.1.255 scope global wlan0\n", ""
+            if args and args[0] == "connect":
+                target = args[1]
+                if target == "192.168.1.99:5555":
+                    return 0, "connected to 192.168.1.99:5555", ""
+                return 0, f"cannot connect to {target}: Connection refused", ""
+            return 0, "", ""
+
+        saved = []
+        with mock.patch.object(core, "find_adb", return_value="adb.exe"), \
+             mock.patch.object(wd, "run_adb", side_effect=fake_run_adb), \
+             mock.patch.object(wd, "is_online", return_value=False), \
+             mock.patch.object(wd, "maybe_relaunch_scrcpy"), \
+             mock.patch.object(core, "save_config", side_effect=lambda c: saved.append(dict(c))):
+            ok = wd.check_once(cfg, verbose=False)
+
+        self.assertTrue(ok)
+        self.assertEqual(cfg["last_wifi_addr"], "192.168.1.99:5555")
+        self.assertEqual(cfg["wifi_ip"], "192.168.1.99")
+        self.assertTrue(saved and saved[-1]["last_wifi_addr"] == "192.168.1.99:5555")
+
+    def test_no_usb_means_no_fallback_success(self):
+        cfg = cfg_set(last_wifi_addr="192.168.1.5:5555", wifi_ip="192.168.1.5")
+
+        def fake_run_adb(adb, args, timeout=12):
+            if "devices" in args:
+                return 0, "List of devices attached\n", ""
+            if args and args[0] == "connect":
+                return 0, "cannot connect to 192.168.1.5:5555: Connection refused", ""
+            return 0, "", ""
+
+        with mock.patch.object(core, "find_adb", return_value="adb.exe"), \
+             mock.patch.object(wd, "run_adb", side_effect=fake_run_adb), \
+             mock.patch.object(wd, "is_online", return_value=False), \
+             mock.patch.object(wd, "maybe_relaunch_scrcpy"):
+            ok = wd.check_once(cfg, verbose=False)
+        self.assertFalse(ok)
+
+
+
+class DiagnosticsOfflineTests(unittest.TestCase):
+    def test_collect_diagnostics_without_device(self):
+        import types
+        b = StubBackend(cfg_set(), [(lambda a: a[:1] == ["version"], (0, "Android Debug Bridge version 1.0.41", ""))])
+        fake_proc = types.SimpleNamespace(stdout="scrcpy 2.x\n", stderr="")
+        with mock.patch.object(bk.subprocess, "run", return_value=fake_proc):
+            items = b.collect_diagnostics("")
+        b.close()
+        self.assertTrue(len(items) >= 8)
+        self.assertTrue(any("Python" in txt for _, txt in items))
+        self.assertTrue(any("跳过设备侧检测" in txt for _, txt in items))
+
+
+class FrozenModeTests(unittest.TestCase):
+    def test_watchdog_command_frozen(self):
+        fake_exe = r"C://Apps//PhoneRemote//PhoneRemote.exe"
+        with mock.patch.object(sys, "frozen", True, create=True), \
+             mock.patch.object(sys, "executable", fake_exe):
+            self.assertEqual(core.watchdog_command(), [fake_exe, "--watchdog"])
+
+    def test_install_autostart_frozen(self):
+        import tempfile
+        fake_exe = r"C://Apps//PhoneRemote//PhoneRemote.exe"
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = os.path.join(tmp, "PhoneRemoteWatchdog.bat")
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(sys, "executable", fake_exe), \
+                 mock.patch.object(core, "autostart_path", return_value=bat):
+                ok, path = core.install_autostart()
+                self.assertTrue(ok)
+                raw = open(bat, "rb").read()
+            self.assertIn(b"--watchdog", raw)
+            self.assertIn(b"PhoneRemote.exe", raw)
+            self.assertNotIn(b"watchdog.py", raw)
+
+    def test_start_watchdog_frozen_launches_self(self):
+        import sys as _sys
+        fake_exe = r"C://Apps//PhoneRemote//PhoneRemote.exe"
+        calls = []
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                calls.append(cmd)
+        statuses = [(False, 0)] + [(True, 4321)] * 20
+        with mock.patch.object(_sys, "frozen", True, create=True), \
+             mock.patch.object(_sys, "executable", fake_exe), \
+             mock.patch.object(core, "watchdog_status", side_effect=statuses), \
+             mock.patch.object(core.subprocess, "Popen", FakePopen):
+            ok, msg = core.start_watchdog()
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], [fake_exe, "--watchdog"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,3 +13,12 @@ __pycache__/
 # 下载临时文件与压缩包
 *.part
 *.zip
+
+# PyInstaller 打包产物
+build/
+dist/
+*.spec
+
+# onedir 临时构建目录
+build*/
+dist*/

@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """PhoneRemote 后台无线守护进程（无界面）。
 
-由主界面「守护与自启」页或 start_phone_remote.bat 启动。
-周期检测记忆中无线地址，断线自动执行 adb connect 重连；可选在恢复后自动拉起 scrcpy。
+由主界面「自动重连」页控制启停（或登录自启）。
+- 优先按记忆无线地址重连（adb connect）
+- 若记忆地址失败，但检测到手机通过 USB 在线，自动读取手机当前 WLAN IP 重新连接，
+  可应对手机 DHCP 换 IP 导致的断线，并把新地址回写到配置
 
 命令行（供脚本 / 排错使用）：
   pythonw.exe watchdog.py          常驻后台
+  python.exe  watchdog.py --start  启动后台守护
   python.exe  watchdog.py --once   单次检测并重连，成功退出码 0
   python.exe  watchdog.py --stop   停止已运行的守护进程
   python.exe  watchdog.py --status 查看守护运行状态
@@ -14,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -64,15 +68,51 @@ def target_addr(cfg: dict) -> str:
     return ""
 
 
+def usb_online_serial(adb: str) -> str:
+    """返回当前在线的非 Wi-Fi ADB 设备序列号；没有则返回空字符串。"""
+    rc, out, _ = run_adb(adb, ["devices"], timeout=10)
+    if rc != 0:
+        return ""
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
+            return parts[0]
+    return ""
+
+
+def phone_wlan_ip(adb: str, serial: str) -> str:
+    """读取手机 wlan0 IPv4 地址（用于 USB 兜底自动发现新 IP）。"""
+    for args in (
+        ["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
+        ["-s", serial, "shell", "getprop", "dhcp.wlan0.ipaddress"],
+    ):
+        _, out, _ = run_adb(adb, args, timeout=10)
+        m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", out)
+        if m and not m.group(1).startswith("127."):
+            return m.group(1)
+    return ""
+
+
+def try_connect(adb: str, addr: str, cfg: dict) -> bool:
+    _, out, _ = run_adb(adb, ["connect", addr], timeout=12)
+    low = out.lower()
+    if "connected to" in low and "cannot" not in low and "failed" not in low:
+        log(f"自动重连成功：{addr}", "OK")
+        maybe_relaunch_scrcpy(cfg, addr)
+        return True
+    return False
+
+
 def device_title(adb: str, serial: str) -> str:
     _, out, _ = run_adb(adb, ["-s", serial, "shell", "getprop", "ro.product.model"], timeout=8)
     model = out.splitlines()[0].strip() if out else ""
     return f"{core.APP_NAME} - {model}" if model else core.APP_NAME
 
 
-def maybe_relaunch_scrcpy(cfg: dict, adb: str, serial: str) -> None:
+def maybe_relaunch_scrcpy(cfg: dict, serial: str) -> None:
     if not cfg.get("auto_relaunch_scrcpy", False):
         return
+    adb = core.find_adb(cfg)
     scrcpy = core.find_scrcpy(cfg)
     if not scrcpy:
         log("未找到 scrcpy.exe，跳过自动拉起控制窗口", "WARN")
@@ -86,11 +126,12 @@ def maybe_relaunch_scrcpy(cfg: dict, adb: str, serial: str) -> None:
                 return
         except Exception:
             pass
-    time.sleep(1.2)  # 等待设备就绪
-    if not is_online(adb, serial):
+    time.sleep(1.2)
+    if adb and not is_online(adb, serial):
         log("设备尚未就绪，放弃本次自动拉起控制窗口", "WARN")
         return
-    args = core.build_scrcpy_args(scrcpy, serial, cfg, title=device_title(adb, serial))
+    title = device_title(adb, serial) if adb else core.APP_NAME
+    args = core.build_scrcpy_args(scrcpy, serial, cfg, title=title)
     try:
         p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              creationflags=core.NO_WINDOW)
@@ -104,28 +145,47 @@ def maybe_relaunch_scrcpy(cfg: dict, adb: str, serial: str) -> None:
 
 
 def check_once(cfg: dict, verbose: bool = False) -> bool:
+    """检测记忆地址；失败时若有 USB 在线手机，自动读取最新 WLAN IP 兜底连接。"""
     adb = core.find_adb(cfg)
     if not adb:
-        log("未找到 adb.exe，请先在主界面『设备与诊断』下载工具链或安装 platform-tools", "ERROR")
+        log("未找到 adb.exe，请先运行主界面『一键准备工具链』", "ERROR")
         return False
     addr = target_addr(cfg)
-    if not addr:
+    tried: set[str] = set()
+    if addr:
+        tried.add(addr)
+        if is_online(adb, addr):
+            if verbose:
+                log(f"无线在线：{addr}", "OK")
+            return True
         if verbose:
-            log("尚未记忆无线地址（先完成一次无线激活或配对）", "WARN")
-        return False
-    if is_online(adb, addr):
-        if verbose:
-            log(f"无线在线：{addr}", "OK")
-        return True
+            log(f"检测到无线断开：{addr}，尝试自动重连…", "WARN")
+        if try_connect(adb, addr, cfg):
+            return True
+
+    # 兜底：手机若插着 USB，直接读手机当前 IP，应对换 IP 导致的记忆地址失效
+    usb = usb_online_serial(adb)
+    if usb:
+        ip = phone_wlan_ip(adb, usb)
+        if ip:
+            port = str(cfg.get("wifi_port") or 5555)
+            cand = f"{ip}:{port}"
+            if cand not in tried:
+                log(f"通过 USB 读取到手机当前 WLAN IP（{cand}），尝试连接…", "INFO")
+                if try_connect(adb, cand, cfg):
+                    cfg["wifi_ip"] = ip
+                    cfg["wifi_port"] = int(port) if port.isdigit() else 5555
+                    cfg["last_wifi_addr"] = cand
+                    cfg["serial"] = cand
+                    try:
+                        core.save_config(cfg)
+                    except Exception as e:
+                        log(f"回写无线地址配置失败: {e}", "WARN")
+                    log(f"已自动更新记忆无线地址为 {cand}", "OK")
+                    return True
+
     if verbose:
-        log(f"检测到无线断开：{addr}，尝试自动重连…", "WARN")
-    rc, out, err = run_adb(adb, ["connect", addr], timeout=12)
-    if "connected to" in out.lower() and "cannot" not in out.lower():
-        log(f"自动重连成功：{addr}", "OK")
-        maybe_relaunch_scrcpy(cfg, adb, addr)
-        return True
-    if verbose:
-        log(f"重连未成功：{out or err}（若手机重启或切换 Wi-Fi，请插 USB 线运行『无线激活向导』）", "WARN")
+        log(f"重连未成功：{addr or '未设置记忆地址'}（若手机已重启，5555 端口失效，请插 USB 运行『USB 激活无线』）", "WARN")
     return False
 
 
@@ -189,7 +249,7 @@ def main() -> None:
     last_fail_log = 0.0
     try:
         while True:
-            cfg = core.load_config()  # 每轮重读配置，界面修改即时生效
+            cfg = core.load_config()
             if not cfg.get("watchdog_enabled", True):
                 last_state = None
                 time.sleep(2)
@@ -201,13 +261,12 @@ def main() -> None:
                     log(f"无线连接已恢复：{addr}", "OK")
             else:
                 if last_state is True:
-                    log(f"无线连接已断开：{addr}，持续尝试自动重连", "WARN")
+                    log(f"无线连接已断开：{addr or '未设置'}，持续尝试自动重连", "WARN")
                 if time.time() - last_fail_log > 180:
                     last_fail_log = time.time()
-                    log("重连暂未成功：若手机已重启或切换 Wi-Fi，请插一次 USB 线并运行『无线激活向导』恢复端口", "WARN")
+                    log("重连暂未成功：若手机已重启，请插 USB 运行『USB 激活无线』恢复端口", "WARN")
             last_state = ok
             interval = max(5, int(cfg.get("watchdog_interval", 10) or 10))
-            # 分段睡眠，便于配置暂停后尽快生效
             for _ in range(interval):
                 time.sleep(1)
                 if not core.load_config().get("watchdog_enabled", True):
