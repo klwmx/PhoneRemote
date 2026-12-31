@@ -81,6 +81,11 @@ def make_portable_zip() -> str:
 
 
 def main() -> int:
+    # CI 英文系统默认 stdout 编码可能为 cp1252，直接打印中文会抛 UnicodeEncodeError；统一按 UTF-8 输出
+    for _s in (sys.stdout, sys.stderr):
+        if _s is not None and hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="PhoneRemote Windows 打包脚本")
     parser.add_argument("--all", action="store_true", help="同时生成单文件 exe 与 zip 便携版")
     opts = parser.parse_args()
