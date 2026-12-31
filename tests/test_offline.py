@@ -446,5 +446,49 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertFalse(r["has_update"])
         self.assertIn("timeout", r["error"])
 
+class SyncToDirTests(unittest.TestCase):
+    def test_whitelist_sync_preserves_personal_data(self):
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location(
+            "sync_to_dir", os.path.join(ROOT, "scripts", "sync_to_dir.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            dst = os.path.join(tmp, "dst")
+            os.makedirs(os.path.join(src, "scripts"))
+            os.makedirs(os.path.join(dst, "logs"))
+            for rel in ("core.py", "watchdog.py", "scripts/build_exe.py"):
+                with open(os.path.join(src, rel.replace("/", os.sep)), "w", encoding="utf-8") as f:
+                    f.write("NEW\n")
+            with open(os.path.join(src, "config.json"), "w", encoding="utf-8") as f:
+                f.write("SHOULD_NOT_COPY")
+            with open(os.path.join(dst, "config.json"), "w", encoding="utf-8") as f:
+                f.write("PERSONAL_CFG")
+            with open(os.path.join(dst, "logs", "keep.log"), "w", encoding="utf-8") as f:
+                f.write("LOG")
+            with open(os.path.join(dst, "PhoneRemote.exe"), "wb") as f:
+                f.write(b"EXE")
+
+            # dry-run 不写入文件
+            preview = mod.sync_dir(src, dst, dry_run=True)
+            self.assertIn("core.py", preview)
+            self.assertNotIn("config.json", preview)
+            self.assertFalse(os.path.exists(os.path.join(dst, "core.py")))
+
+            done = mod.sync_dir(src, dst)
+            self.assertIn("core.py", done)
+            with open(os.path.join(dst, "config.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "PERSONAL_CFG")
+            with open(os.path.join(dst, "logs", "keep.log"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "LOG")
+            self.assertTrue(os.path.exists(os.path.join(dst, "PhoneRemote.exe")))
+            self.assertFalse(os.path.exists(os.path.join(dst, "config.json.bak")))
+            with self.assertRaises(ValueError):
+                mod.sync_dir(src, src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

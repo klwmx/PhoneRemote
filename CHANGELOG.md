@@ -1,5 +1,15 @@
 # 更新日志
 
+## v2.1.2 — 2026-12-31
+
+### 工程与维护
+- **首次由 GitHub Actions 标签全流程自动发版**：推送 `v2.1.2` 标签自动完成 28 项离线测试、单文件 exe 与 zip 绿色版打包、SHA256 生成与 Release 说明发布，Release 资产与源码标签完全一致。
+- 新增 `scripts/sync_to_dir.py`：白名单源码同步脚本，可把开发目录源码安全同步到独立运行目录，绝不触碰 `config.json`、`python_path.txt`、`logs/`、`tools/`、`vendor/` 及任何 exe，支持 `--dry-run` 预览。
+- `scripts/build_exe.py` 的 UTF-8 输出修复（解决英文 Windows CI 默认 `cp1252` 编码报错）正式纳入发版标签。
+
+### 文档
+- README 新增 Release 版本、Actions 构建与 License 徽章；修正手机重启后恢复无线的说明（与 v2.1.1 自动补开 tcpip 行为一致），补充「投屏时关闭手机屏幕」省电防窥提示。
+
 ## v2.1.1 — 2026-12-31
 
 ### 新增

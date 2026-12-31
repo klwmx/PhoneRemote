@@ -30,7 +30,7 @@ import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 if getattr(sys, "frozen", False):

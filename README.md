@@ -1,10 +1,14 @@
 # PhoneRemote
 
+[![Release](https://img.shields.io/github/v/release/klwmx/PhoneRemote)](https://github.com/klwmx/PhoneRemote/releases)
+[![Release Build](https://github.com/klwmx/PhoneRemote/actions/workflows/release.yml/badge.svg)](https://github.com/klwmx/PhoneRemote/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **用 Windows 电脑远程控制 Android 手机**：实时画面、鼠标触控、键盘输入、剪贴板双向同步、文件传输、APK 安装、截图录屏、通知快照，以及断线自动重连与登录自启。全部功能都可以在图形界面中完成，无需命令行操作。
 
 底层基于 [ADB](https://developer.android.com/tools/adb) 与 [scrcpy](https://github.com/Genymobile/scrcpy)：**免 Root、手机端无需安装 App**，适配任意可开启 USB 调试的 Android 手机（不绑定品牌或机型）。
 
-> 当前版本：v2.1.1 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
+> 当前版本：v2.1.2 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
 
 ---
 
@@ -50,8 +54,8 @@ v2.1.0 改为**左侧导航栏 + 独立工作页**布局：每页只聚焦一类
 
 打开仓库的 [Releases 页面](https://github.com/klwmx/PhoneRemote/releases/latest)，按喜好二选一：
 
-- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.1-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
-- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.1-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
+- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.2-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
+- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.2-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
 2. 首次使用：进入左侧 **设备与工具** 页，点 **一键准备 / 更新工具链**，程序会自动下载 scrcpy / adb（到 exe 同级的 `tools/`）和剪贴板助手（到 `vendor/`）并校验哈希。
 3. 配置、日志、截图等都会保存在 **exe 所在目录**（`config.json`、`logs/`、`tools/`、`vendor/`）；后台守护与登录自启直接复用 `PhoneRemote.exe --watchdog`，不依赖本机 Python。
 4. 如果 Windows SmartScreen 提示「未知发布者」（开源个人项目未购买代码签名证书的常见提示），点「更多信息」→「仍要运行」即可；也可核对 Releases 页面提供的 SHA256。
@@ -106,6 +110,7 @@ python scripts/build_exe.py --all
 
 - 若系统找不到 Python：将 `python.exe` 的完整路径写入程序目录下的 `python_path.txt`，或把便携版 Python 放到 `python\` 子目录（保持 `python\python.exe`）；启动器也支持 `py -3` 与 PATH 中的 `python`。
 - 仓库不包含 scrcpy 二进制（遵循上游分发方式，减小仓库体积），由程序内一键下载。
+- 若你把源码 clone 在另一个开发目录、日常却在固定运行目录使用，可执行 `python scripts/sync_to_dir.py <运行目录> --dry-run` 预览后再去掉 `--dry-run` 同步：它只覆盖白名单源码与启动脚本，不会改动运行目录的 `config.json`、日志、工具链或 exe。
 
 ### 4. 连接并控制
 
@@ -118,8 +123,10 @@ python scripts/build_exe.py --all
 | --- | --- |
 | Android 11+ 且手机有「无线调试」 | 主界面填写配对地址、配对码与连接端口 → **配对并连接** |
 | Android 11 以下 / 无「无线调试」开关的机型 | 插 USB → **USB 激活无线**（内部执行 `adb tcpip 5555` + `adb connect`） |
-| 手机重启 / 切换 Wi-Fi 后 | 5555 端口失效，插一次 USB 线重新运行向导（守护无法凭空重开端口） |
-| 无线频繁掉线 | 在路由器为手机绑定固定 IP；关闭该 Wi-Fi 的「随机 MAC」（否则绑定会失效）；关闭路由器 AP 隔离；关闭手机对该应用的省电限制；或改用 USB |
+| 手机重启 / 切换 Wi-Fi 后 | 手机重启后 5555 端口会关闭；若已开启后台守护，只需插一下 USB 线，守护会自动补开 tcpip 并无线重连（默认 5 分钟冷却防抖），也可手动点 **USB 激活无线** |
+| 无线频繁掉线 / IP 常变 | 首选在路由器为手机绑定「静态 DHCP / 地址保留」固定 IP（手机端同时关闭该 Wi-Fi 的「随机 MAC」，否则绑定可能失效）；关闭路由器 AP 隔离；关闭手机省电限制；或改用 USB |
+
+> 省电防窥小技巧：在「投屏控制」页勾选「投屏时关闭手机屏幕」再启动投屏，电脑可操作手机而手机屏幕保持熄灭（scrcpy `--turn-screen-off`）。
 
 ## 后台守护与登录自启
 
