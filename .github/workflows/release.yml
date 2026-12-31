@@ -1,0 +1,91 @@
+name: Release
+
+# 推送 v* 标签时：测试 + 打包单文件 exe 与 zip 绿色版 + 自动发布 GitHub Release
+# 在 Actions 页面手动触发（workflow_dispatch）时：仅测试与打包验证，不创建 Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Run offline unit tests
+        run: python tests/test_offline.py
+
+      - name: Build single-file exe and portable zip
+        run: python scripts/build_exe.py --all
+
+      - name: Rename artifacts and generate release notes with SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $version = $env:GITHUB_REF.Substring(10)
+          } else {
+            $version = "manual-test"
+          }
+          $verNum = $version.TrimStart("v")
+          $dist = Join-Path $PWD "dist"
+          $exeSrc = Join-Path $dist "PhoneRemote.exe"
+          $zipSrc = Join-Path $dist "PhoneRemote-portable.zip"
+          $exeDst = Join-Path $dist "PhoneRemote-$verNum-windows-x64.exe"
+          $zipDst = Join-Path $dist "PhoneRemote-$verNum-windows-x64-portable.zip"
+          Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
+          Copy-Item -LiteralPath $zipSrc -Destination $zipDst -Force
+          $shaExe = (Get-FileHash -Algorithm SHA256 -LiteralPath $exeDst).Hash.ToLower()
+          $shaZip = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipDst).Hash.ToLower()
+
+          $lines = @(
+            "### 下载哪个？",
+            "",
+            ("- **PhoneRemote-{0}-windows-x64-portable.zip（推荐日常用，启动快）**：解压后进入 PhoneRemote 文件夹，双击 PhoneRemote.exe 即可（约 1~2 秒出窗口）。" -f $verNum),
+            ("- **PhoneRemote-{0}-windows-x64.exe（单文件免解压）**：下载后直接双击即可。注意单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒 才显示窗口，属正常现象。" -f $verNum),
+            "",
+            "两者都**不需要安装 Python**。配置 config.json、日志 logs/、下载的工具链 tools/ 与 vendor/ 均保存在 exe 所在目录。",
+            "",
+            "### 首次使用 3 步",
+            "1. 手机开启 USB 调试并连接电脑授权（华为/荣耀手机请开启「USB 调试（安全设置）」以允许键鼠注入）。",
+            "2. 运行 PhoneRemote.exe，进入左侧 **设备与工具** 页 → 点 **一键准备 / 更新工具链**（自动下载并校验 scrcpy/adb 与剪贴板助手）。",
+            "3. 到 **连接设备** 页插着 USB 点 **USB 激活无线**（或直接点 **自动连接**），即可拔线无线使用。",
+            "",
+            "> 若 Windows SmartScreen 提示「未知发布者」（个人开源项目未购买代码签名证书），点「更多信息」→「仍要运行」。",
+            "> 软件内置在线更新检测（通过 GitHub Releases API 检查新版本，发现新版后点击状态栏按钮跳转下载页）。",
+            "",
+            "### SHA256 校验值",
+            ("- **PhoneRemote-{0}-windows-x64.exe**：" -f $verNum) + $shaExe,
+            ("- **PhoneRemote-{0}-windows-x64-portable.zip**：" -f $verNum) + $shaZip
+          )
+          $notes = $lines -join [Environment]::NewLine
+          [IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $notes, [Text.UTF8Encoding]::new($false))
+          Write-Host "Artifacts prepared for version $verNum"
+          Get-ChildItem $dist -Filter "PhoneRemote-$verNum-*" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PhoneRemote ${{ github.ref_name }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/PhoneRemote-*-windows-x64.exe
+            dist/PhoneRemote-*-windows-x64-portable.zip

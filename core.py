@@ -24,12 +24,14 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
+PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 if getattr(sys, "frozen", False):
     # PyInstaller 打包后的 exe：配置、日志与工具链放在 exe 同级目录
@@ -79,6 +81,7 @@ DEFAULT_CONFIG = {
     # 守护
     "watchdog_enabled": True,
     "watchdog_interval": 10,        # 秒，最小 5
+    "auto_tcpip_cooldown": 300,    # 无线断开后经 USB 自动开启 5555 的冷却秒数（防频繁重启 adbd）
     "auto_relaunch_scrcpy": False,
     # 文件
     "push_target": "/sdcard/Download/",
@@ -701,3 +704,59 @@ def toolchain_status(cfg: dict) -> dict:
         "config": CONFIG_PATH,
         "logs": LOG_DIR,
     }
+
+
+# ---------------------------------------------------------------------------
+# 在线检查更新（仅依赖 GitHub 公开 Releases API，无需自建服务器与 Token）
+# ---------------------------------------------------------------------------
+RELEASES_LATEST_API = f"https://api.github.com/repos/{PROJECT_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{PROJECT_REPO}/releases/latest"
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """将 'v2.1.1' / '2.1' 解析为数字元组用于比较；无法识别时返回 (0,)。"""
+    m = re.search(r"(\d+(?:\.\d+)*)", str(text or ""))
+    if not m:
+        return (0,)
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """判断 latest 版本号是否高于 current（忽略 v 前缀，位数不足补 0）。"""
+    a, b = parse_version(latest), parse_version(current)
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return a > b
+
+
+def check_for_update(current: str = APP_VERSION, timeout: float = 8.0) -> dict:
+    """请求 GitHub 最新 Release 并比对版本，返回 {ok, has_update, latest, current, url, error}。"""
+    result = {"ok": False, "has_update": False, "latest": "", "current": current,
+              "url": RELEASES_PAGE_URL, "error": ""}
+    req = urllib.request.Request(RELEASES_LATEST_API, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"PhoneRemote-UpdateCheck/{current}",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            # 仓库暂未发布 Release，视为已是最新
+            result.update({"ok": True, "latest": f"v{current}"})
+        else:
+            result["error"] = f"HTTP {e.code}"
+        return result
+    except Exception as e:
+        result["error"] = str(e)
+        return result
+    tag = str((data or {}).get("tag_name") or "").strip()
+    if not tag:
+        result["error"] = "Release 响应缺少 tag_name"
+        return result
+    result["latest"] = tag
+    result["url"] = str(data.get("html_url") or RELEASES_PAGE_URL)
+    result["has_update"] = is_newer_version(tag, current)
+    result["ok"] = True
+    return result

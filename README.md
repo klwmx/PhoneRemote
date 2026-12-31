@@ -4,7 +4,7 @@
 
 底层基于 [ADB](https://developer.android.com/tools/adb) 与 [scrcpy](https://github.com/Genymobile/scrcpy)：**免 Root、手机端无需安装 App**，适配任意可开启 USB 调试的 Android 手机（不绑定品牌或机型）。
 
-> 当前版本：v2.1.0 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
+> 当前版本：v2.1.1 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
 
 ---
 
@@ -21,7 +21,8 @@
 | 文件 | 推送 / 拉取 / 浏览 | 可多选推送、远程目录浏览与双击进入、拉取到本地；支持 APK 安装 |
 | 通知 | 快照查看与保存 | 读取 `dumpsys notification`，受 Android 9+ 隐私策略限制 |
 | 设备信息 | 型号、系统、分辨率、电量、IP 等 | 一键刷新；支持输入注入权限检测与环境自检、诊断报告导出 |
-| 守护 | 断线自动重连（单一后台服务） | 一个开关控制后台守护；支持手机换 IP 后通过 USB 自动发现新地址重连 |
+| 守护 | 断线自动重连 + 插线无感恢复（单一后台服务） | 一个开关控制后台守护；手机换 IP 自动读取最新地址；手机重启导致 5555 关闭时插 USB 线自动补开端口恢复（5 分钟冷却防抖） |
+| 更新 | 在线更新检测（无需服务器） | 通过 GitHub 公开 Releases API 检查新版；状态栏按钮提示，启动静默检测一次，失败不打扰，点击跳转 Release 下载页 |
 | 自启 | 登录 Windows 自动启动守护 | 界面勾选即可写入 / 移除当前用户启动项，无需改注册表 |
 | 快捷按键 | 8 个常用手机按键 | 返回 / 主页 / 最近任务 / 亮屏息屏 / 展开通知栏 / 横竖屏切换 / 音量±，直接作用于手机 |
 | 工具链 | 一键准备 scrcpy 与 adb-clip | 镜像优先、GitHub 直连兜底；scrcpy 自动校验官方 SHA256；一个按钮同时备齐 |
@@ -29,6 +30,12 @@
 ## 界面概览
 
 v2.1.0 改为**左侧导航栏 + 独立工作页**布局：每页只聚焦一类任务，底部只有一行状态栏；运行日志、环境自检、通知快照与使用说明都在独立窗口弹出，不再常驻挤占页面。
+
+![连接设备界面预览](docs/images/overview-connect.png)
+
+![投屏控制与快捷按键](docs/images/overview-control.png)
+
+> 以上截图均为虚构示例数据，仅用于展示布局。
 
 1. **连接设备**：设备列表、自动连接（推荐）、USB 激活无线、手动 IP / 配对弹窗、当前设备概览、截屏与复制无线地址。
 2. **投屏控制**：启动 / 只读 / 停止投屏、截屏、画质三档预设与编码器、4 个常用行为开关（含 MP4 录屏），以及 8 个手机快捷按键。
@@ -43,8 +50,8 @@ v2.1.0 改为**左侧导航栏 + 独立工作页**布局：每页只聚焦一类
 
 打开仓库的 [Releases 页面](https://github.com/klwmx/PhoneRemote/releases/latest)，按喜好二选一：
 
-- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.0-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
-- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.0-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
+- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.1-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
+- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.1-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
 2. 首次使用：进入左侧 **设备与工具** 页，点 **一键准备 / 更新工具链**，程序会自动下载 scrcpy / adb（到 exe 同级的 `tools/`）和剪贴板助手（到 `vendor/`）并校验哈希。
 3. 配置、日志、截图等都会保存在 **exe 所在目录**（`config.json`、`logs/`、`tools/`、`vendor/`）；后台守护与登录自启直接复用 `PhoneRemote.exe --watchdog`，不依赖本机 Python。
 4. 如果 Windows SmartScreen 提示「未知发布者」（开源个人项目未购买代码签名证书的常见提示），点「更多信息」→「仍要运行」即可；也可核对 Releases 页面提供的 SHA256。
@@ -65,9 +72,13 @@ python phone_remote.py          # 或双击 start_phone_remote.bat
 
 ```bash
 pip install pyinstaller
-python scripts/build_exe.py
-# 产物位于 dist/PhoneRemote.exe
+python scripts/build_exe.py --all
+# 单文件 exe 位于 dist/PhoneRemote.exe，便携 zip 位于 dist/PhoneRemote-portable.zip
 ```
+
+### 云端自动发版（维护者）
+
+仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送形如 `v2.1.2` 的标签后，GitHub 云端 Windows 会自动运行离线测试、打包上述两种安装包、计算 SHA256 并发布对应 Release；在 Actions 页面手动运行工作流则只做测试与打包验证、不创建 Release。软件内的「检查更新」按钮会自动检测到新发布的 Release。
 
 ---
 

@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 import time
+import webbrowser
 import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
@@ -90,6 +91,7 @@ class App(tk.Tk):
         self.after(120, self._drain_log)
         self.after(250, lambda: self.refresh_devices(initial=True))
         self.after(500, self._status_tick)
+        self.after(3000, lambda: self.check_update(manual=False))
 
     # ------------------------------------------------------------------ 界面框架
     def _build_ui(self) -> None:
@@ -172,6 +174,11 @@ class App(tk.Tk):
         tk.Label(bar, textvariable=self.status_var, bg="#e5e7eb", fg="#374151",
                  font=("Microsoft YaHei UI", 9)).pack(side="left", padx=12)
         ttk.Button(bar, text="日志", width=7, command=self.open_log_window).pack(side="right", padx=6, pady=1)
+        self._update_url = ""
+        self._update_available = False
+        self._update_checking = False
+        self.update_btn = ttk.Button(bar, text=f"检查更新", width=20, command=self.on_update_button)
+        self.update_btn.pack(side="right", padx=(2, 0), pady=1)
 
         body = tk.Frame(right, bg="#f3f5f7")
         body.pack(fill="both", expand=True)
@@ -261,8 +268,8 @@ class App(tk.Tk):
         ttk.Button(r2, text="截屏到电脑", width=12, command=self.screenshot).pack(side="left", padx=(0, 6))
         ttk.Button(r2, text="复制无线地址", width=12, command=self.copy_wifi_address).pack(side="left")
 
-        ttk.Label(page, text="提示：手机重启或切换 Wi-Fi 后端口会失效，插一次 USB 点『USB 激活无线』即可恢复；日常掉线请在左侧『自动重连』开启后台守护。",
-                  foreground="#6b7280", wraplength=880).pack(anchor="w", pady=(2, 0))
+        ttk.Label(page, text="提示：开启【自动重连】守护后，手机重启只需插一下 USB 线即可自动恢复无线（也可手动点【USB 激活无线】）。",
+                  foreground="#6b7280", wraplength=880).pack(anchor="w", pady=(8, 0))
 
     def _build_control_page(self) -> None:
         page = self.pages["control"]
@@ -428,7 +435,7 @@ class App(tk.Tk):
         self.watchdog_interval.bind("<<ComboboxSelected>>", lambda _e: self._sync_daemon_options())
         ttk.Button(r, text="立即检测一次", command=self.daemon_check_once).pack(side="left", padx=(0, 8))
         ttk.Button(r, text="守护日志", command=self._view_watchdog_log).pack(side="left")
-        ttk.Label(c1, text="智能重连：先试记忆地址；失败且手机插着 USB 时，会自动读取手机最新 WLAN IP 连接（应对换 IP），无需手动改地址。",
+        ttk.Label(c1, text="智能重连：先试记忆地址；失败且插着 USB 时自动读取最新 IP；手机重启导致端口未开时自动补开 5555（插线即恢复，5 分钟冷却防抖）。",
                   foreground="#4b5563", wraplength=880).pack(anchor="w", pady=(6, 0))
 
         c2 = self._card(page, "开机自启", pady=(0, 10))
@@ -531,6 +538,54 @@ class App(tk.Tk):
             self.status_var.set(f"已保存：{path}")
         except Exception as e:
             messagebox.showerror("保存失败", str(e), parent=self)
+
+    # ------------------------------------------------------------------ 在线更新检测
+    def check_update(self, manual: bool = True) -> None:
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if manual:
+            self.update_btn.configure(text="正在检查…")
+
+        def work():
+            info = core.check_for_update()
+            self.ui_q.put(lambda: self._on_update_result(info, manual))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_result(self, info: dict, manual: bool) -> None:
+        self._update_checking = False
+        if not self.winfo_exists():
+            return
+        if info.get("ok") and info.get("has_update"):
+            self._update_available = True
+            self._update_url = info.get("url") or core.RELEASES_PAGE_URL
+            latest = info.get("latest", "")
+            self.update_btn.configure(text=f"新版 {latest} · 去下载")
+            if manual:
+                messagebox.showinfo("发现新版本", f"发现新版本 {latest}（当前 v{core.APP_VERSION}）。\n点击右下角「去下载」按钮即可打开下载页面。")
+        elif info.get("ok"):
+            self._update_available = False
+            self._update_url = ""
+            self.update_btn.configure(text=f"已是最新 v{core.APP_VERSION}")
+            if manual:
+                messagebox.showinfo("检查更新", f"当前已是最新版本（v{core.APP_VERSION}）。")
+                self.after(6000, lambda: (not self._update_available) and self.update_btn.configure(text="检查更新"))
+        else:
+            self._update_available = False
+            self._update_url = ""
+            self.update_btn.configure(text="检查更新")
+            if manual:
+                messagebox.showwarning(
+                    "检查更新未完成",
+                    f"暂时无法访问 GitHub 检查更新，可稍后再试或直接打开下载页。\n\n错误信息：{info.get('error', '')[:120]}",
+                )
+
+    def on_update_button(self) -> None:
+        if self._update_available and self._update_url:
+            webbrowser.open(self._update_url)
+        else:
+            self.check_update(manual=True)
 
     def open_log_window(self) -> None:
         if self.log_win is not None:

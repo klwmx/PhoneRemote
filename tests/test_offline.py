@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -350,6 +352,99 @@ class FrozenModeTests(unittest.TestCase):
             ok, msg = core.start_watchdog()
         self.assertTrue(ok)
         self.assertEqual(calls[0], [fake_exe, "--watchdog"])
+
+
+class AutoTcpipRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = core.DEFAULT_CONFIG.copy()
+        self.cfg["wifi_ip"] = "192.168.1.50"
+        self.cfg["wifi_port"] = 5555
+        self.cfg["last_wifi_addr"] = "192.168.1.50:5555"
+        self.saved = []
+
+    def run_check(self, is_online_map, connect_results, usb_serial="USBSERIAL1", ip="192.168.1.50"):
+        adb_calls = []
+
+        def fake_run_adb(adb, args, timeout=12):
+            adb_calls.append(args)
+            if args[:1] == ["-s"] and "tcpip" in args:
+                return 0, f"restarting in TCP mode port: {args[-1]}", ""
+            return 0, "", ""
+
+        with mock.patch.object(wd.core, "find_adb", return_value="/fake/adb"), \
+             mock.patch.object(wd.core, "save_config", side_effect=lambda c: self.saved.append(dict(c))), \
+             mock.patch.object(wd, "is_online", side_effect=lambda adb, s: is_online_map.get(s, False)), \
+             mock.patch.object(wd, "usb_online_serial", return_value=usb_serial), \
+             mock.patch.object(wd, "phone_wlan_ip", return_value=ip), \
+             mock.patch.object(wd, "try_connect", side_effect=list(connect_results)), \
+             mock.patch.object(wd, "run_adb", side_effect=fake_run_adb), \
+             mock.patch.object(wd.time, "sleep", return_value=None):
+            ok = wd.check_once(self.cfg, verbose=False)
+        tcpip_calls = [a for a in adb_calls if "tcpip" in a]
+        return ok, tcpip_calls
+
+    def test_online_wifi_never_triggers_tcpip(self):
+        ok, tcpip = self.run_check({"192.168.1.50:5555": True}, [])
+        self.assertTrue(ok)
+        self.assertEqual(tcpip, [])
+
+    def test_reboot_phone_with_usb_auto_tcpip_recovers(self):
+        # 记忆地址和候选地址首次 connect 均失败（端口未开），tcpip 后第二次 connect 成功
+        ok, tcpip = self.run_check({}, [False, True], ip="192.168.1.50")
+        self.assertTrue(ok)
+        self.assertEqual(tcpip, [["-s", "USBSERIAL1", "tcpip", "5555"]])
+        self.assertEqual(self.cfg["last_wifi_addr"], "192.168.1.50:5555")
+        self.assertIn("_last_auto_tcpip_ts", self.cfg)
+        self.assertTrue(len(self.saved) >= 2)
+
+    def test_cooldown_blocks_repeated_tcpip(self):
+        self.cfg["_last_auto_tcpip_ts"] = time.time()
+        ok, tcpip = self.run_check({}, [False], ip="192.168.1.50")
+        self.assertFalse(ok)
+        self.assertEqual(tcpip, [])
+
+    def test_no_usb_does_not_tcpip(self):
+        ok, tcpip = self.run_check({}, [False], usb_serial="", ip="")
+        self.assertFalse(ok)
+        self.assertEqual(tcpip, [])
+
+
+class UpdateCheckTests(unittest.TestCase):
+    def test_version_parse_and_compare(self):
+        self.assertEqual(core.parse_version("v2.1.1"), (2, 1, 1))
+        self.assertEqual(core.parse_version("PhoneRemote-2.2"), (2, 2))
+        self.assertTrue(core.is_newer_version("v2.2.0", "2.1.1"))
+        self.assertTrue(core.is_newer_version("2.1.0.1", "2.1.0"))
+        self.assertFalse(core.is_newer_version("2.1", "2.1.0"))
+        self.assertFalse(core.is_newer_version("v2.1.0", "2.1.1"))
+
+    def _fake_response(self, payload):
+        import io
+        body = json.dumps(payload).encode("utf-8")
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+        return Resp(body)
+
+    def test_check_for_update_found_and_uptodate(self):
+        with mock.patch.object(core.urllib.request, "urlopen",
+                               return_value=self._fake_response({"tag_name": "v9.9.9", "html_url": "https://github.com/klwmx/PhoneRemote/releases/tag/v9.9.9"})):
+            r = core.check_for_update(current="2.1.1")
+        self.assertTrue(r["ok"] and r["has_update"])
+        self.assertEqual(r["latest"], "v9.9.9")
+        with mock.patch.object(core.urllib.request, "urlopen",
+                               return_value=self._fake_response({"tag_name": "v2.1.1", "html_url": "x"})):
+            r2 = core.check_for_update(current="2.1.1")
+        self.assertTrue(r2["ok"] and not r2["has_update"])
+
+    def test_check_for_update_network_error_is_soft(self):
+        with mock.patch.object(core.urllib.request, "urlopen", side_effect=OSError("timeout")):
+            r = core.check_for_update(current="2.1.1")
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["has_update"])
+        self.assertIn("timeout", r["error"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

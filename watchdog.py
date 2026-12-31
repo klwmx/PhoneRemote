@@ -144,8 +144,49 @@ def maybe_relaunch_scrcpy(cfg: dict, serial: str) -> None:
     log(f"无线恢复后已自动拉起控制窗口 (pid={p.pid})", "OK")
 
 
+
+def try_usb_tcpip_recovery(adb: str, usb: str, ip: str, port: str, cfg: dict,
+                           verbose: bool = False) -> bool:
+    """手机重启导致 5555 未开启时，通过 USB 补执行 adb tcpip（带持久化冷却防抖）。"""
+    cooldown = int(cfg.get("auto_tcpip_cooldown") or 300)
+    last_ts = float(cfg.get("_last_auto_tcpip_ts") or 0)
+    now = time.time()
+    remain = cooldown - (now - last_ts)
+    if remain > 0:
+        if verbose:
+            log(f"自动开启无线端口处于冷却期（剩余 {int(remain)}s），本次跳过", "INFO")
+        return False
+    # 先写冷却时间戳，防止多个入口在冷却窗口内并发重启 adbd
+    cfg["_last_auto_tcpip_ts"] = now
+    try:
+        core.save_config(cfg)
+    except Exception:
+        pass
+    log(f"无线端口未开启（可能手机重启过），通过 USB 自动执行 adb tcpip {port} 恢复无线…", "INFO")
+    rc, out, err = run_adb(adb, ["-s", usb, "tcpip", str(port)], timeout=25)
+    if rc != 0:
+        log(f"USB 激活 tcpip 失败：{(err or out)[:200]}", "WARN")
+        return False
+    # adbd 切换监听模式会短暂重启，等待 USB 重新就绪后再连接无线
+    time.sleep(4)
+    fresh_ip = phone_wlan_ip(adb, usb) or ip
+    cand = f"{fresh_ip}:{port}"
+    if try_connect(adb, cand, cfg):
+        cfg["wifi_ip"] = fresh_ip
+        cfg["wifi_port"] = int(port) if str(port).isdigit() else 5555
+        cfg["last_wifi_addr"] = cand
+        cfg["serial"] = cand
+        try:
+            core.save_config(cfg)
+        except Exception as e:
+            log(f"回写无线地址配置失败: {e}", "WARN")
+        log(f"插线无感恢复成功：{cand}，现在可以拔掉 USB 数据线", "OK")
+        return True
+    log("adb tcpip 已执行但无线仍未连上（请确认手机已连 Wi-Fi、与电脑同网段且未开启 AP 隔离）", "WARN")
+    return False
+
 def check_once(cfg: dict, verbose: bool = False) -> bool:
-    """检测记忆地址；失败时若有 USB 在线手机，自动读取最新 WLAN IP 兜底连接。"""
+    """检测记忆地址；失败时若有 USB 在线手机，自动读取最新 IP，仍失败则补开 tcpip 端口。"""
     adb = core.find_adb(cfg)
     if not adb:
         log("未找到 adb.exe，请先运行主界面『一键准备工具链』", "ERROR")
@@ -183,9 +224,12 @@ def check_once(cfg: dict, verbose: bool = False) -> bool:
                         log(f"回写无线地址配置失败: {e}", "WARN")
                     log(f"已自动更新记忆无线地址为 {cand}", "OK")
                     return True
+            # 普通重连仍失败：手机可能刚重启、5555 端口未开启，自动经 USB 补开端口
+            if try_usb_tcpip_recovery(adb, usb, ip, port, cfg, verbose=verbose):
+                return True
 
     if verbose:
-        log(f"重连未成功：{addr or '未设置记忆地址'}（若手机已重启，5555 端口失效，请插 USB 运行『USB 激活无线』）", "WARN")
+        log(f"重连未成功：{addr or '未设置记忆地址'}（若手机已重启且插着 USB，守护会自动尝试恢复；也可手动点『USB 激活无线』）", "WARN")
     return False
 
 
