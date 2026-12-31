@@ -1,0 +1,201 @@
+# PhoneRemote
+
+**用 Windows 电脑远程控制 Android 手机**：实时画面、鼠标触控、键盘输入、剪贴板双向同步、文件传输、APK 安装、截图录屏、通知快照，以及断线自动重连与登录自启。全部功能都可以在图形界面中完成，无需命令行操作。
+
+底层基于 [ADB](https://developer.android.com/tools/adb) 与 [scrcpy](https://github.com/Genymobile/scrcpy)：**免 Root、手机端无需安装 App**，适配任意可开启 USB 调试的 Android 手机（不绑定品牌或机型）。
+
+> 当前版本：v2.0.0 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
+
+---
+
+## 功能特性
+
+| 模块 | 能力 | 说明 |
+| --- | --- | --- |
+| 连接 | 无线优先、有线兜底 | 自动复用在线无线设备 → 尝试记忆地址 → 仅有 USB 时自动执行 `adb tcpip 5555` 激活无线 → 仍失败直接用 USB 控制 |
+| 无线调试配对 | Android 11+ 首次免线连接 | 在手机「无线调试」中查看 IP:配对端口 与 6 位配对码，填入即可 |
+| 无线激活向导 | 4 步可视化操作 | 检测 USB 授权 → 读取手机 WLAN IP（失败可手动填写）→ tcpip 激活并连接 → 记忆地址 |
+| 远程控制 | 画面 + 触控 + 键鼠 | 最大边长 / 帧率 / 码率 / 编码器可调；支持只读模式、停止控制、截屏 |
+| 录屏 | 启动控制时录制 MP4 | 在「连接与控制」勾选后，随控制窗口自动录制到 `logs/recordings/` |
+| 剪贴板 | 双向同步 | scrcpy 原生同步（手机→电脑自动；电脑→手机在控制窗口按 `Ctrl+V`）；可选 adb-clip 独立读写兜底 |
+| 文件 | 推送 / 拉取 / 浏览 | 可多选推送、远程目录浏览与双击进入、拉取到本地；支持 APK 安装 |
+| 通知 | 快照查看与保存 | 读取 `dumpsys notification`，受 Android 9+ 隐私策略限制 |
+| 设备信息 | 型号、系统、分辨率、电量、IP 等 | 一键刷新；支持输入注入权限检测与环境自检、诊断报告导出 |
+| 守护 | 断线自动重连 | 界面内守护 + 独立后台守护两种模式；可设置无线恢复后自动拉起控制窗口 |
+| 自启 | 登录 Windows 自动启动守护 | 界面勾选即可写入 / 移除当前用户启动项，无需改注册表 |
+| 工具链 | 一键下载 scrcpy 与 adb-clip | 镜像优先、GitHub 直连兜底；scrcpy 自动校验官方 SHA256 |
+
+## 界面概览
+
+主程序共 6 个标签页，底部为实时运行日志（同时写入 `logs/phone_remote.log`）：
+
+1. **连接与控制**：设备列表、自动连接、无线激活向导、指定地址连接、记忆地址直连、无线调试配对；启动 / 停止控制、只读模式、截图、画质参数与行为选项。
+2. **文件与媒体**：截图目录、录屏目录、推送文件（可多选）、安装 APK、手机远程目录浏览与拉取。
+3. **剪贴板与通知**：剪贴板助手部署、电脑↔手机独立读写、电脑剪贴板预览；通知快照刷新与保存。
+4. **设备与诊断**：设备信息面板、输入注入检测、环境自检、诊断报告导出、工具链状态与下载、进度条。
+5. **守护与自启**：后台守护启动 / 停止 / 单次检测、登录自启开关、重连策略与间隔设置。
+6. **使用说明**：内置图文说明与排错速查。
+
+## 快速开始
+
+### 1. 准备
+
+- Windows 10 / 11（64 位）
+- Python 3.9+（官网安装包默认包含 tkinter，本项目仅使用标准库，无第三方依赖）
+- 手机端一次性设置（见下文）
+- scrcpy / adb：首次进入「设备与诊断」页点击 **一键下载 / 更新 scrcpy**（下载到 `tools/`），或自行安装并加入 `PATH`
+
+### 2. 手机端一次性设置
+
+1. 打开开发者选项：设置 → 关于手机 → 连续点击「版本号」7 次（不同品牌可能是「HarmonyOS 版本」「MIUI 版本」等）。
+2. 在「开发者选项」中开启：
+   - **USB 调试**
+   - **USB 调试（安全设置）**：华为 / 荣耀等机型用于允许模拟点击与输入，不开则键鼠 / 触控无法控制，开启后需重启手机
+   - **无线调试**：Android 11 及以上提供，用于免线配对；部分 HarmonyOS 4 机型没有此开关，可直接用 USB 激活无线
+3. 用 USB 数据线连接电脑，手机通知栏选择「传输文件」，在弹窗中勾选「始终允许使用这台计算机进行调试」→ 允许。
+
+### 3. 启动
+
+双击 `start_phone_remote.bat`（或中文名 `启动PhoneRemote.bat`）。
+
+- 若系统找不到 Python：将 `python.exe` 的完整路径写入程序目录下的 `python_path.txt`，或把便携版 Python 放到 `python\` 子目录（保持 `python\python.exe`）；启动器也支持 `py -3` 与 PATH 中的 `python`。
+- 仓库不包含 scrcpy 二进制（遵循上游分发方式，减小仓库体积），由程序内一键下载。
+
+### 4. 连接并控制
+
+- 点 **自动连接（无线优先）**；或插 USB 线点 **无线激活向导**，成功后即可拔线。
+- 点 **启动远程控制**，在 scrcpy 控制窗口中用键鼠操作手机；顶部「控制窗口」会显示运行状态。
+
+## 无线连接策略与稳定性建议
+
+| 场景 | 做法 |
+| --- | --- |
+| Android 11+ 且手机有「无线调试」 | 主界面填写配对地址、配对码与连接端口 → **配对并连接** |
+| Android 11 以下 / 无「无线调试」开关的机型 | 插 USB → **无线激活向导**（内部执行 `adb tcpip 5555` + `adb connect`） |
+| 手机重启 / 切换 Wi-Fi 后 | 5555 端口失效，插一次 USB 线重新运行向导（守护无法凭空重开端口） |
+| 无线频繁掉线 | 在路由器为手机绑定固定 IP；关闭该 Wi-Fi 的「随机 MAC」（否则绑定会失效）；关闭路由器 AP 隔离；关闭手机对该应用的省电限制；或改用 USB |
+
+## 后台守护与登录自启
+
+- **后台守护**：独立无界面进程，关闭主界面后仍持续检测记忆地址并自动重连；可在「守护与自启」页启停或单次检测。
+- **登录自启**：勾选「登录 Windows 时自动启动后台守护」即可写入当前用户启动项 `PhoneRemoteWatchdog.bat`，取消勾选即移除。
+- **界面内重连**：仅主界面打开时生效；检测到后台守护运行时自动让位，避免重复操作。
+- 命令行等价入口（脚本或排错用）：
+
+```bat
+python watchdog.py --start    :: 启动后台守护
+python watchdog.py --status   :: 查看状态
+python watchdog.py --once     :: 单次检测并重连
+python watchdog.py --stop     :: 停止后台守护
+```
+
+## 功能边界
+
+| 类别 | 项目 | 说明 |
+| --- | --- | --- |
+| 稳定实现 | 画面、键鼠触控、剪贴板、文件、截图、录屏 | 基于 ADB + scrcpy 的通用能力 |
+| 有条件实现 | 无线直连 | 首次通常需要一次 USB 授权或 Android 11+ 配对；需同网段且关闭 AP 隔离 |
+| 关键前提 | 触控 / 键鼠注入 | 需开启「USB 调试（安全设置）」（部分机型叫法不同）并重启，否则报 `INJECT_EVENTS` |
+| 可选组件 | 剪贴板独立读写、通知快照 | 依赖 adb-clip 且需手机亮屏解锁；通知正文受 Android 9+ 限制可能缺失 |
+| 系统限制 | 银行 / 支付 / DRM 应用黑屏、锁屏输入受限 | 系统级保护，无合法绕过方式 |
+| 非目标 | 手机控制电脑 | 不在本项目范围内 |
+
+## 常用快捷键（scrcpy 控制窗口）
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 返回 | 鼠标右键 |
+| 主页 | 鼠标中键 |
+| 上下滑动 | 滚轮 |
+| 复制 / 剪切 / 粘贴 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` |
+| 全屏 | `Alt+F` |
+| 以按键事件粘贴电脑剪贴板 | `Ctrl+Shift+V` |
+
+更多快捷键见 scrcpy 官方文档。
+
+## 目录结构
+
+```text
+PhoneRemote/
+├─ phone_remote.py          主程序（Tkinter GUI + 交互逻辑）
+├─ core.py                  配置、工具链定位与下载、自启、守护控制、Win32 剪贴板
+├─ watchdog.py              后台无线守护（命令行 + 被界面调用）
+├─ start_phone_remote.bat   主启动器（ASCII 文件名）
+├─ 启动PhoneRemote.bat      同一启动器的中文别名
+├─ watchdog_start.bat       后台守护启动（命令行备用）
+├─ watchdog_stop.bat        后台守护停止（命令行备用）
+├─ config.example.json      配置示例（首次运行自动生成 config.json）
+├─ tests/test_offline.py    离线单元测试（不依赖真机）
+├─ docs/使用说明.md          详细使用手册
+├─ config.json              运行时生成，已被 .gitignore 忽略
+├─ python_path.txt          可选，指定 python.exe 路径，已被忽略
+├─ logs/                    日志、截图、录屏、通知快照，已被忽略
+├─ tools/                   scrcpy / adb 下载目录，已被忽略
+└─ vendor/                  adb-clip 下载目录，已被忽略
+```
+
+## 配置说明
+
+`config.json` 首次运行自动生成，与 `config.example.json` 字段一致；界面中的修改会立即保存。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `wifi_ip` / `wifi_port` | 空 / `5555` | 最近使用的无线地址 |
+| `last_wifi_addr` | 空 | 记忆的 `IP:端口`，自动重连与「直连记忆」使用 |
+| `serial` | 空 | 上次选中的设备序列号或无线地址 |
+| `max_size` / `max_fps` / `video_bit_rate` / `video_codec` | `1080` / `30` / `4M` / `auto` | 画面参数 |
+| `no_audio` / `turn_screen_off` / `show_touches` / `legacy_paste` | 按界面默认 | scrcpy 行为开关 |
+| `clipboard_autosync` | `true` | scrcpy 剪贴板自动同步 |
+| `record_on_start` | `false` | 启动控制时同时录制 MP4 |
+| `watchdog_enabled` / `watchdog_interval` | `true` / `10` | 自动重连开关与间隔（秒，最小 5） |
+| `auto_relaunch_scrcpy` | `false` | 无线恢复后自动拉起控制窗口 |
+| `push_target` / `remote_path` / `last_local_dir` | `/sdcard/Download/` 等 | 文件推送目标、远程浏览路径、本地默认目录 |
+| `adb_override` / `tool_dir` / `vendor_dir` | 空 | 高级：自定义 adb、工具或助手目录 |
+
+## 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| `adb devices` 显示 `unauthorized` | 在手机弹窗勾选「始终允许」并点允许；未弹出时重新插拔数据线 |
+| `INJECT_EVENTS` / `SecurityException` | 开启「USB 调试（安全设置）」并重启手机 |
+| 连上了但黑屏 | 降低最大边长、切换 `h264` 编码器，确认手机已解锁且未被省电策略限制 |
+| 电脑 → 手机粘贴无效 | 在控制窗口按 `Ctrl+V`；若仍无效请勾选「兼容粘贴模式」，或改用输入法输入 |
+| 中文粘贴乱码 | 勾选「兼容粘贴模式」 |
+| 手机找不到「无线调试」 | 属正常现象（部分 HarmonyOS 4 机型没有），请使用「无线激活向导」 |
+| 无线连不上 | 确认同一 Wi-Fi、关闭 AP 隔离；USB 激活一次；重启手机后需重新激活 |
+| 双击 BAT 闪退或找不到 Python | 安装 python.org 的 Python 3.9+（勾选 Add to PATH），或写 `python_path.txt` |
+| 一键下载失败 | 检查网络；程序会按多个镜像 + GitHub 直连依次重试；也可手动下载 scrcpy 压缩包解压到 `tools/` |
+| 剪贴板独立读写失败 | 需亮屏解锁并部署 adb-clip；优先用 scrcpy 原生同步 |
+
+## 开发与测试
+
+```bat
+python -m py_compile core.py watchdog.py phone_remote.py
+python tests\test_offline.py
+```
+
+离线测试通过桩后端覆盖 scrcpy 参数组装、设备解析、无线激活 / 配对、远程目录解析、设备信息采集等逻辑，不依赖真实手机；真机验证需连接一台已授权调试的 Android 手机。
+
+## 隐私与合规
+
+- 本工具仅在电脑与本机 USB / 局域网连接的手机之间通过 ADB 通信，不上传任何数据、不依赖云端服务。
+- 请仅用于**你本人拥有或已获明确授权**的设备；遵守当地法律法规与设备使用条款。
+- 银行、支付、DRM 等应用的截屏 / 输入限制属于系统保护，本项目不提供任何绕过手段。
+
+## 致谢
+
+- [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）：画面传输与键鼠触控注入
+- [adb-clip](https://github.com/polygraphene/adb-clip)（可选组件）：手机剪贴板独立读写
+- [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)：adb
+
+本项目仅分发自身源代码；上述第三方工具由程序运行时按用户操作从官方发布页下载，其许可证与版权归各自作者所有。
+
+## License
+
+[MIT](LICENSE) © 2026 klwmx
+
+---
+
+## English Overview
+
+**PhoneRemote** is a Windows desktop GUI for controlling Android phones over ADB + scrcpy. It supports wireless-first connections (USB activation or Android 11+ wireless debugging pairing) with USB fallback, live screen with mouse and keyboard control, bidirectional clipboard sync, file transfer and APK installs, screenshots and MP4 recording, notification snapshots, device diagnostics, automatic reconnection daemon, and Windows logon autostart. No root and no phone-side app installation required. All features are available from the Tkinter GUI; only the Python standard library is needed. The scrcpy/adb toolchain can be downloaded and SHA-256 verified from within the app. Requires Windows 10/11 and Python 3.9+.

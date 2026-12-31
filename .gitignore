@@ -1,0 +1,15 @@
+# 本地运行产物与个人配置（不提交）
+config.json
+python_path.txt
+logs/
+tools/
+vendor/
+python/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 下载临时文件与压缩包
+*.part
+*.zip
