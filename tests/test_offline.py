@@ -871,5 +871,37 @@ class BugfixRegressionTests(unittest.TestCase):
             b.close()
 
 
+class SmoothStreamingTests(unittest.TestCase):
+    """无线投屏流畅度优化：mDNS 关闭、H.265 自动回落判定。"""
+
+    def test_adb_mdns_disabled_by_default(self):
+        # core 导入时即设置 ADB_MDNS=0，由本进程传给所有 adb 子进程
+        self.assertEqual(os.environ.get("ADB_MDNS"), "0")
+
+    def test_codec_error_text_positive(self):
+        samples = [
+            "ERROR: Video codec 'h265' not supported by this device",
+            "[server] ERROR: Could not find video encoder for HEVC",
+            "WARN: h265 encoder failed to initialize",
+        ]
+        for s in samples:
+            self.assertTrue(bk.codec_error_text(s), s)
+
+    def test_codec_error_text_negative(self):
+        samples = [
+            "",
+            "INFO: scrcpy 5.2 <https://github.com/Genymobile/scrcpy>",
+            "Keyboard shortcut MOD+H is not supported on this device",  # 与视频编码无关
+            "录屏文件已保存",
+        ]
+        for s in samples:
+            self.assertFalse(bk.codec_error_text(s), s)
+
+    def test_scrcpy_args_h265_passthrough(self):
+        cfg = cfg_set(video_codec="h265")
+        args = core.build_scrcpy_args("scrcpy", "1.2.3.4:5555", cfg)
+        self.assertIn("--video-codec=h265", args)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

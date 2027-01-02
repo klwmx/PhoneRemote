@@ -28,6 +28,20 @@ def _timestamped_path(folder: str, prefix: str, ext: str) -> str:
     return path
 
 
+def codec_error_text(err: str) -> bool:
+    """判断 scrcpy 的 stderr 是否像"视频编码器不受支持"，用于 H.265 自动回落 H.264。"""
+    if not err:
+        return False
+    low = err.lower()
+    mentions_codec = ("h265" in low or "hevc" in low
+                      or "video codec" in low or "video encoder" in low
+                      or "encoder" in low)
+    mentions_failure = ("not support" in low or "unsupported" in low
+                        or "could not" in low or "cannot" in low
+                        or "fail" in low or "error" in low)
+    return mentions_codec and mentions_failure
+
+
 class AdbBackend:
     def __init__(self, log_queue: queue.Queue, cfg: dict):
         self.cfg = cfg
@@ -209,6 +223,7 @@ class AdbBackend:
     def start_scrcpy(self, serial: str, read_only: bool = False) -> bool:
         if not self.ensure_scrcpy():
             return False
+        self._codec_fallback = False
         cfg = self.cfg
         record_path: str | None = None
         if cfg.get("record_on_start", False):
@@ -217,8 +232,16 @@ class AdbBackend:
             self.log(f"已开启录屏：{record_path}")
         self.record_path = record_path
         model = self.get_prop(serial, "ro.product.model") or "Android"
+        return self._launch_scrcpy(serial, read_only, record_path, model)
+
+    def _launch_scrcpy(self, serial: str, read_only: bool,
+                       record_path: str | None, model: str) -> bool:
+        cfg = self.cfg
+        eff = dict(cfg)
+        if getattr(self, "_codec_fallback", False):
+            eff["video_codec"] = "h264"
         args = core.build_scrcpy_args(
-            self.scrcpy, serial, cfg, title=f"PhoneRemote - {model}",
+            self.scrcpy, serial, eff, title=f"PhoneRemote - {model}",
             read_only=read_only, record_path=record_path,
         )
         self.log("启动 scrcpy: " + " ".join(args[1:]), "OK")
@@ -233,8 +256,11 @@ class AdbBackend:
             return False
 
         proc = self.proc
+        relaunched = False
 
         def watch():
+            nonlocal relaunched
+            started_at = time.monotonic()
             try:
                 out, err = proc.communicate(timeout=None)
                 if out:
@@ -244,17 +270,29 @@ class AdbBackend:
                 self.log(f"scrcpy 已退出 (code={proc.returncode})")
                 if "INJECT_EVENTS" in (err or ""):
                     self.log("需要在手机开启『USB 调试（安全设置）』并重启手机后，才能用键鼠控制", "ERROR")
+                # H.265 不受设备支持时快速失败：自动回落 H.264 重启一次
+                ran = time.monotonic() - started_at
+                if (str(cfg.get("video_codec") or "").lower() == "h265"
+                        and not getattr(self, "_codec_fallback", False)
+                        and ran < 10 and codec_error_text(err or "")):
+                    self._codec_fallback = True
+                    relaunched = True
+                    self.log("当前设备不支持 H.265 编码，已自动改用 H.264 重启投屏", "WARN")
+                    self.proc = None
+                    self._launch_scrcpy(serial, read_only, record_path, model)
+                    return
                 if record_path and os.path.isfile(record_path):
                     self.log(f"录屏文件已保存：{record_path}", "OK")
             except Exception as e:
                 self.log(f"scrcpy 监听异常: {e}", "ERROR")
             finally:
-                cb = self.on_scrcpy_exit
-                if cb:
-                    try:
-                        cb()
-                    except Exception:
-                        pass
+                if not relaunched:
+                    cb = self.on_scrcpy_exit
+                    if cb:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
 
         threading.Thread(target=watch, daemon=True).start()
         return True
@@ -485,6 +523,30 @@ class AdbBackend:
         add("INFO", f"记忆无线地址: {addr or '未设置'} | 自动重连: "
                     f"{'开' if self.cfg.get('watchdog_enabled', True) else '关'} | "
                     f"间隔 {self.cfg.get('watchdog_interval', 10)}s")
+
+        # 电脑网络类型（无线投屏卡顿排查）
+        try:
+            p = subprocess.run(
+                ["netsh", "wlan", "show", "interfaces"], capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
+                creationflags=core.NO_WINDOW,
+            )
+            txt = p.stdout or ""
+            if re.search(r"(?:State|状态)\s*:\s*(connected|已连接)", txt, re.IGNORECASE):
+                m = re.search(r"(?:信道|Channel)\s*:\s*(\d+)", txt)
+                if m:
+                    ch = int(m.group(1))
+                    if ch <= 14:
+                        add("WARN", f"电脑经 Wi-Fi 连接（信道 {ch}，2.4GHz 频段）：带宽有限，"
+                                    f"无线投屏建议改连 5GHz Wi-Fi，或让电脑改用有线网")
+                    else:
+                        add("OK", f"电脑经 Wi-Fi 连接（信道 {ch}，5GHz 频段）：无线网络条件良好")
+                else:
+                    add("INFO", "电脑经 Wi-Fi 连接（未能识别频段）")
+            else:
+                add("OK", "电脑未连接 Wi-Fi（可能为有线网）：无线投屏瓶颈仅在手机侧 Wi-Fi")
+        except Exception:
+            add("INFO", "未能检测电脑网络类型")
 
         if serial:
             dev = next((d for d in self.list_devices() if d["serial"] == serial), None)

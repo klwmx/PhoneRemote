@@ -35,6 +35,12 @@ APP_NAME = "PhoneRemote"
 APP_VERSION = "2.1.5"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
+# 关闭 adb server 的 mDNS 自动发现扫描（ADB_MDNS=0 由本进程传给所有 adb 子进程）。
+# adb server 的 mDNS 后台扫描在部分无线环境下会造成 scrcpy 投屏周期性卡顿；
+# 本程序连接与配对均为手动填写 IP:端口，不依赖 mDNS 自动发现，默认关闭。
+# 注意：对本程序启动之前就已存在的 adb server 不生效，重启电脑或重启 adb 后生效。
+os.environ.setdefault("ADB_MDNS", "0")
+
 if getattr(sys, "frozen", False):
     # PyInstaller 打包后的 exe：配置、日志与工具链放在 exe 同级目录
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
