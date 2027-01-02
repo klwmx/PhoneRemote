@@ -14,7 +14,7 @@
 
 Built on [ADB](https://developer.android.com/tools/adb) and [scrcpy](https://github.com/Genymobile/scrcpy): **no root, no phone-side app required**, works with any Android phone that supports USB debugging (verified on Huawei HarmonyOS 4.0).
 
-> Current version: v2.1.4 · Platform: Windows 10/11 · Python 3.9+ · License: MIT
+> Current version: v2.1.5 · Platform: Windows 10/11 · Python 3.9+ · License: MIT
 
 ---
 
@@ -53,8 +53,8 @@ Built on [ADB](https://developer.android.com/tools/adb) and [scrcpy](https://git
 
 Open the [Releases page](https://github.com/klwmx/PhoneRemote/releases/latest) and choose:
 
-- **Portable zip (recommended, starts in ~1–2 s)**: download `PhoneRemote-2.1.4-windows-x64-portable.zip`, extract it, then run `PhoneRemote.exe` inside the `PhoneRemote` folder.
-- **Single-file exe (no extraction)**: download `PhoneRemote-2.1.4-windows-x64.exe` and run it anywhere. A single-file build self-extracts its runtime on every launch, so the first window may take 8–15 seconds while antivirus scans it — that is expected.
+- **Portable zip (recommended, starts in ~1–2 s)**: download `PhoneRemote-2.1.5-windows-x64-portable.zip`, extract it, then run `PhoneRemote.exe` inside the `PhoneRemote` folder.
+- **Single-file exe (no extraction)**: download `PhoneRemote-2.1.5-windows-x64.exe` and run it anywhere. A single-file build self-extracts its runtime on every launch, so the first window may take 8–15 seconds while antivirus scans it — that is expected.
 
 1. On first use, open **设备与工具 (Devices & Tools)** and click **一键准备 / 更新工具链 (Prepare / Update toolchain)**. scrcpy/adb are downloaded to `tools/` and the clipboard helper to `vendor/`, with SHA-256 verification.
 2. Configuration, logs, screenshots, tools and vendor files are stored **next to the exe** (`config.json`, `logs/`, `tools/`, `vendor/`). The daemon and logon autostart reuse `PhoneRemote.exe --watchdog`, so no local Python is needed.

@@ -702,5 +702,174 @@ class V214FeatureTests(unittest.TestCase):
             self.assertGreaterEqual(ctypes.sizeof(tray_mod.WNDCLASSW), 48)
 
 
+class BugfixRegressionTests(unittest.TestCase):
+    """针对审查发现的缺陷补充的回归测试。"""
+
+    def test_config_save_three_way_merge_keeps_watchdog_updates(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.json")
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path):
+                # 磁盘上守护已更新无线地址并写入冷却时间戳
+                disk = cfg_set(serial="192.168.1.20:5555", wifi_ip="192.168.1.20",
+                               last_wifi_addr="192.168.1.20:5555", max_fps=30, remote_path="/sdcard/")
+                disk["_last_auto_tcpip_ts"] = 111.0
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(disk, f)
+
+                base = cfg_set(serial="192.168.1.10:5555", wifi_ip="192.168.1.10",
+                               last_wifi_addr="192.168.1.10:5555", max_fps=30, remote_path="/sdcard/")
+                local = dict(base)
+                local["remote_path"] = "/sdcard/Download"  # 界面本地改动
+
+                merged = core.save_config(local, base=base)
+                # 本地未改动的字段保留守护写入的新值；本地改动保留本地值
+                self.assertEqual(merged["last_wifi_addr"], "192.168.1.20:5555")
+                self.assertEqual(merged["serial"], "192.168.1.20:5555")
+                self.assertEqual(merged["remote_path"], "/sdcard/Download")
+                self.assertEqual(merged["_last_auto_tcpip_ts"], 111.0)
+                with open(cfg_path, encoding="utf-8") as f:
+                    on_disk = json.load(f)
+                self.assertEqual(on_disk["last_wifi_addr"], "192.168.1.20:5555")
+                self.assertEqual(on_disk["remote_path"], "/sdcard/Download")
+                self.assertEqual(on_disk["_last_auto_tcpip_ts"], 111.0)
+                # 本地显式修改的字段优先于磁盘
+                local2 = dict(merged)
+                base2 = dict(on_disk)
+                local2["max_fps"] = 60
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(dict(disk, max_fps=30, _last_auto_tcpip_ts=222.0), f)
+                merged2 = core.save_config(local2, base=base2)
+                self.assertEqual(merged2["max_fps"], 60)
+                # 无 base 保存也不应抹掉下划线运行态字段
+                plain = cfg_set(serial="x")
+                merged3 = core.save_config(plain)
+                self.assertEqual(merged3["_last_auto_tcpip_ts"], 222.0)
+                # 不应遗留临时文件
+                self.assertEqual([n for n in os.listdir(tmp) if n.endswith(".tmp")], [])
+
+    def test_saved_devices_dedupe_and_forget_last_device(self):
+        cfg = cfg_set(saved_devices=[
+            {"addr": "192.168.1.2:5555", "model": "M1", "serial": ""},
+            {"addr": "192.168.1.2:5555", "model": "M2", "serial": ""},
+        ])
+        items = core.saved_devices(cfg)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["model"], "M1")
+
+        # 旧式仅有 wifi_ip 的配置：删除唯一设备后不应被兼容回退重新生成
+        legacy = cfg_set(saved_devices=[], last_wifi_addr="", wifi_ip="192.168.1.7")
+        derived = [d["addr"] for d in core.saved_devices(legacy)]
+        self.assertEqual(derived, ["192.168.1.7:5555"])
+        core.forget_device(legacy, "192.168.1.7:5555")
+        self.assertEqual(core.saved_devices(legacy), [])
+        self.assertEqual(legacy["wifi_ip"], "")
+        self.assertEqual(legacy["last_wifi_addr"], "")
+        self.assertEqual(legacy["serial"], "")
+
+    def test_frozen_start_watchdog_waits_for_slow_onedir_cold_start(self):
+        import sys as _sys
+        clock = [1000.0]
+        fake_exe = r"C://Apps//PhoneRemote//PhoneRemote.exe"
+
+        def fake_time():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        def slow_status():
+            ready = clock[0] >= 1004.0  # 模拟 4 秒后才写入 PID 文件（超过旧版 3 秒上限）
+            return (ready, 4321 if ready else 0)
+
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                pass
+
+        with mock.patch.object(_sys, "frozen", True, create=True), \
+             mock.patch.object(_sys, "executable", fake_exe), \
+             mock.patch.object(core, "watchdog_status", side_effect=slow_status), \
+             mock.patch.object(core.subprocess, "Popen", FakePopen), \
+             mock.patch.object(core.time, "time", side_effect=fake_time), \
+             mock.patch.object(core.time, "sleep", side_effect=fake_sleep):
+            ok, msg = core.start_watchdog()
+        self.assertTrue(ok, msg)
+        self.assertGreaterEqual(clock[0], 1004.0)
+
+    def test_tcpip_failure_does_not_consume_cooldown(self):
+        cfg = cfg_set()
+        cfg["_last_auto_tcpip_ts"] = 0.0
+        calls = {"n": 0}
+
+        def fake_run(adb, args, timeout=12):
+            if "tcpip" in args:
+                calls["n"] += 1
+                return 1, "", "error: device offline"
+            return 0, "", ""
+
+        with mock.patch.object(wd, "run_adb", side_effect=fake_run), \
+             mock.patch.object(core, "save_config"), \
+             mock.patch.object(wd, "log"):
+            ok1 = wd.try_usb_tcpip_recovery("adb.exe", "USB1", "192.168.1.5", "5555", cfg)
+            ok2 = wd.try_usb_tcpip_recovery("adb.exe", "USB1", "192.168.1.5", "5555", cfg)
+        self.assertFalse(ok1)
+        self.assertFalse(ok2)
+        self.assertEqual(calls["n"], 2)  # 失败未消耗冷却时间，第二次仍会尝试
+        self.assertEqual(cfg.get("_last_auto_tcpip_ts"), 0.0)
+
+    def test_download_clip_helper_returns_downloaded_paths_not_stale_custom(self):
+        import hashlib
+        import tempfile
+        orig_vendor = core.VENDOR_DIR
+        orig_pins = dict(core.ADB_CLIP_SHA256)
+        payload = b"verified-clip-payload"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def fake_download(urls, dest, **kw):
+            with open(dest, "wb") as f:
+                f.write(payload)
+            return urls[0]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                vendor = os.path.join(tmp, "vendor")
+                custom = os.path.join(tmp, "old_custom")
+                os.makedirs(vendor)
+                os.makedirs(custom)
+                for d in (vendor, custom):
+                    open(os.path.join(d, "clip.jar"), "wb").close()
+                    open(os.path.join(d, "clip"), "wb").close()
+                core.VENDOR_DIR = vendor
+                core.ADB_CLIP_SHA256 = {"clip.jar": digest, "clip": digest}
+                cfg = cfg_set(tool_dir="", vendor_dir=custom)
+                with mock.patch.object(core, "_download_to", side_effect=fake_download):
+                    jar, script = core.download_clip_helper(cfg)
+                self.assertEqual(os.path.dirname(jar), vendor)
+                self.assertEqual(os.path.dirname(script), vendor)
+                with open(jar, "rb") as f:
+                    self.assertEqual(f.read(), payload)
+        finally:
+            core.VENDOR_DIR = orig_vendor
+            core.ADB_CLIP_SHA256 = orig_pins
+
+    def test_screenshot_paths_unique_within_same_millisecond(self):
+        import tempfile
+        import types
+        b = StubBackend(cfg_set())
+        fake_proc = types.SimpleNamespace(returncode=0, stdout=b"\x89PNG\r\n\x1a\nDATA", stderr=b"")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(core, "SHOT_DIR", tmp), \
+                     mock.patch.object(core, "ensure_log_dirs"), \
+                     mock.patch.object(bk.subprocess, "run", return_value=fake_proc):
+                    p1 = b.capture_screenshot("SERIAL")
+                    p2 = b.capture_screenshot("SERIAL")
+                self.assertTrue(p1 and p2)
+                self.assertNotEqual(p1, p2)
+                self.assertTrue(os.path.isfile(p1) and os.path.isfile(p2))
+        finally:
+            b.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

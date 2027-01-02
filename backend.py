@@ -16,6 +16,18 @@ from datetime import datetime
 import core
 
 
+def _timestamped_path(folder: str, prefix: str, ext: str) -> str:
+    """生成带毫秒时间戳且不重名的输出文件路径（同一毫秒内重复调用自动追加序号）。"""
+    now = datetime.now()
+    stem = f"{prefix}_{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond // 1000:03d}"
+    path = os.path.join(folder, stem + ext)
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{stem}_{n}{ext}")
+        n += 1
+    return path
+
+
 class AdbBackend:
     def __init__(self, log_queue: queue.Queue, cfg: dict):
         self.cfg = cfg
@@ -88,8 +100,8 @@ class AdbBackend:
         return "'" + s.replace("'", "'\\''") + "'"
 
     # ---------- 设备与连接 ----------
-    def list_devices(self) -> list[dict]:
-        rc, out, err = self.run(["devices", "-l"], timeout=20)
+    def list_devices(self, quiet: bool = False) -> list[dict]:
+        rc, out, err = self.run(["devices", "-l"], timeout=20, quiet=quiet)
         devices = []
         for line in out.splitlines()[1:]:
             parts = line.split()
@@ -201,7 +213,7 @@ class AdbBackend:
         record_path: str | None = None
         if cfg.get("record_on_start", False):
             core.ensure_log_dirs()
-            record_path = os.path.join(core.RECORD_DIR, f"record_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4")
+            record_path = _timestamped_path(core.RECORD_DIR, "record", ".mp4")
             self.log(f"已开启录屏：{record_path}")
         self.record_path = record_path
         model = self.get_prop(serial, "ro.product.model") or "Android"
@@ -263,7 +275,7 @@ class AdbBackend:
         if not self.ensure_adb():
             return None
         core.ensure_log_dirs()
-        path = os.path.join(core.SHOT_DIR, f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        path = _timestamped_path(core.SHOT_DIR, "screenshot", ".png")
         cmd = [self.adb, "-s", serial, "exec-out", "screencap", "-p"]
         try:
             p = subprocess.run(cmd, capture_output=True, timeout=45, creationflags=core.NO_WINDOW)
@@ -292,7 +304,10 @@ class AdbBackend:
         return {"clip.jar", "clip"} <= found
 
     def deploy_clipboard_helper(self, serial: str) -> bool:
-        self.refresh_tools()
+        # 仅在当前路径缺失时才重新定位，避免覆盖 ensure() 刚下载并校验过的文件（自定义 vendor_dir 旧文件优先级问题）
+        if not (self.clip_helper and os.path.isfile(self.clip_helper)
+                and os.path.isfile(self.clip_script)):
+            self.refresh_tools()
         if not (os.path.isfile(self.clip_helper) and os.path.isfile(self.clip_script)):
             self.log("本地缺少 vendor/clip.jar 与 vendor/clip，请先下载剪贴板助手组件", "ERROR")
             return False
@@ -546,11 +561,12 @@ class AdbBackend:
         if not (os.path.isfile(self.clip_helper) and os.path.isfile(self.clip_script)):
             self.log("本地缺少剪贴板助手组件，自动下载 adb-clip…")
             try:
-                core.download_clip_helper(self.cfg, log=self.log)
+                jar, script = core.download_clip_helper(self.cfg, log=self.log)
             except Exception as e:
                 self.log(f"下载剪贴板助手失败：{e}", "ERROR")
                 return False
-            self.refresh_tools()
+            # 使用本次下载并校验过的路径，而不是重新定位（可能被自定义目录里的旧文件抢占）
+            self.clip_helper, self.clip_script = jar, script
         if self.clipboard_helper_ready(serial):
             return True
         return self.deploy_clipboard_helper(serial)

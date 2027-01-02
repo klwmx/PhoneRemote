@@ -165,6 +165,12 @@ def try_usb_tcpip_recovery(adb: str, usb: str, ip: str, port: str, cfg: dict,
     log(f"无线端口未开启（可能手机重启过），通过 USB 自动执行 adb tcpip {port} 恢复无线…", "INFO")
     rc, out, err = run_adb(adb, ["-s", usb, "tcpip", str(port)], timeout=25)
     if rc != 0:
+        # 命令失败（如手机关机/授权未完成）不消耗冷却时间，恢复后下一轮仍可立即重试
+        cfg["_last_auto_tcpip_ts"] = last_ts
+        try:
+            core.save_config(cfg)
+        except Exception:
+            pass
         log(f"USB 激活 tcpip 失败：{(err or out)[:200]}", "WARN")
         return False
     # adbd 切换监听模式会短暂重启：短间隔重试连接，避免固定长时间等待或慢机型首次连接失败

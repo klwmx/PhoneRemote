@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import glob
 import hashlib
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +32,7 @@ import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.1.5"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 if getattr(sys, "frozen", False):
@@ -143,8 +145,20 @@ def safe_float(value, default: float) -> float:
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
+def _read_config_from_disk() -> dict:
+    """读取磁盘上的现有配置；文件不存在或损坏时返回空字典（仅内部合并用）。"""
+    if not os.path.exists(CONFIG_PATH):
+        return {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -156,14 +170,48 @@ def load_config() -> dict:
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict, base: dict | None = None) -> dict:
+    """原子写回配置，返回实际写入的合并结果。
+
+    - base 不为 None 时做扁平三方合并：本地相对 base 未改动、但磁盘已被其它进程
+      （如后台守护）更新的字段，保留磁盘的新值；本地改动优先。
+    - 以 "_" 开头的运行态字段（如守护的自动 tcpip 冷却时间戳）在缺少时从磁盘保留，
+      避免界面用旧快照保存配置时抹掉守护状态。
+    - 临时文件名带 PID/线程号并在 replace 冲突时短暂重试，避免 GUI 与守护同时保存时
+      共用 config.json.tmp 造成半截文件。
+    """
+    result = dict(cfg)
+    disk = _read_config_from_disk()
+    if base is not None:
+        for k, v in disk.items():
+            if k in result and k in base and result[k] == base[k] and v != base[k]:
+                result[k] = v
+    for k, v in disk.items():
+        if str(k).startswith("_") and k not in result:
+            result[k] = v
+
+    tmp = f"{CONFIG_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        tmp = CONFIG_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_PATH)
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, CONFIG_PATH)
+                last_err = None
+                break
+            except PermissionError as e:
+                last_err = e
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception as e:
         print(f"[config] 保存失败: {e}")
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    return result
 
 
 def ensure_log_dirs() -> None:
@@ -247,11 +295,13 @@ def saved_devices(cfg: dict) -> list[dict]:
     """返回规范化后的已保存设备列表；旧配置没有该字段时把当前记忆地址视为一台设备。"""
     raw = cfg.get("saved_devices")
     out: list[dict] = []
+    seen: set[str] = set()
     if isinstance(raw, list):
         for it in raw:
             if isinstance(it, dict):
                 addr = str(it.get("addr") or "").strip()
-                if addr:
+                if addr and addr not in seen:
+                    seen.add(addr)
                     out.append({"addr": addr,
                                 "model": str(it.get("model") or "").strip(),
                                 "serial": str(it.get("serial") or "").strip()})
@@ -287,6 +337,11 @@ def forget_device(cfg: dict, addr: str) -> list[dict]:
     addr = str(addr or "").strip()
     items = [it for it in saved_devices(cfg) if it["addr"] != addr]
     cfg["saved_devices"] = items
+    if not items:
+        # 列表已空时同步清掉旧式单地址字段，否则 saved_devices() 的兼容回退会把它重新变回一台设备
+        cfg["last_wifi_addr"] = ""
+        cfg["wifi_ip"] = ""
+        cfg["serial"] = ""
     return items
 
 
@@ -746,8 +801,10 @@ def start_watchdog() -> tuple[bool, str]:
         subprocess.Popen(cmd, **kwargs)
     except Exception as e:
         return False, f"启动失败: {e}"
-    # 等待守护写入 PID 文件（最多 3 秒）
-    deadline = time.time() + 3.0
+    # 等待守护写入 PID 文件：源码版启动快（约 3 秒）；单文件 exe 冷启动需先自解压运行时，
+    # 首次或杀毒扫描时可能超过 10 秒，因此放宽等待时间避免误报启动失败。
+    wait_seconds = 20.0 if getattr(sys, "frozen", False) else 3.0
+    deadline = time.time() + wait_seconds
     while time.time() < deadline:
         running, pid = watchdog_status()
         if running:
@@ -945,10 +1002,11 @@ def download_clip_helper(cfg: dict, progress_cb=None, log=None, cancel_flag=None
                 raise DownloadError(f"剪贴板助手 {name} SHA256 校验失败：期望 {expected}，实际 {actual}")
             if log:
                 log(f"剪贴板助手 {name} SHA256 校验通过")
-    jar, script = vendor_paths(cfg)
+    # 组件固定下载到 VENDOR_DIR，返回的文件路径必须指向本次下载并已校验的位置，
+    # 不能再用 vendor_paths()（它可能优先命中自定义目录里的旧文件）。
+    jar, script = os.path.join(VENDOR_DIR, "clip.jar"), os.path.join(VENDOR_DIR, "clip")
     if not (os.path.isfile(jar) and os.path.isfile(script)):
-        # vendor_paths 可能命中自定义目录；确保本次落盘的文件被使用
-        jar, script = os.path.join(VENDOR_DIR, "clip.jar"), os.path.join(VENDOR_DIR, "clip")
+        raise DownloadError("剪贴板助手组件下载后未找到文件")
     if log:
         log("剪贴板助手组件已下载到 vendor/", "OK")
     return jar, script

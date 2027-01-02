@@ -69,6 +69,8 @@ class App(tk.Tk):
         self.configure(bg="#f3f5f7")
 
         self.cfg = core.load_config()
+        self._cfg_base = dict(self.cfg)  # 用于与后台守护并发写配置时做三方合并
+        self._cfg_lock = threading.Lock()
         self.q: queue.Queue = queue.Queue()
         self.ui_q: queue.Queue = queue.Queue()
         self.backend = AdbBackend(self.q, self.cfg)
@@ -77,6 +79,9 @@ class App(tk.Tk):
         self.selected_serial = self.cfg.get("serial", "")
         self.busy = False
         self._info_busy = False
+        self._info_pending = False
+        self._devices_polling = False
+        self._tick_count = 0
         self.downloading = False
         self.current_page = "connect"
         self.remote_items: list[dict] = []
@@ -246,6 +251,16 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def _save_config(self) -> None:
+        """保存界面持有的配置：与磁盘做三方合并，保留守护进程更新过的字段，避免旧快照覆盖。"""
+        with self._cfg_lock:
+            merged = core.save_config(self.cfg, base=self._cfg_base)
+            if merged != self.cfg:
+                self.cfg.clear()
+                self.cfg.update(merged)
+            self.backend.cfg = self.cfg
+            self._cfg_base = dict(self.cfg)
+
     def _on_close_window(self) -> None:
         if self._tray is not None and bool(self.cfg.get("minimize_to_tray", True)):
             self.withdraw()
@@ -267,6 +282,12 @@ class App(tk.Tk):
 
     def _quit_app(self) -> None:
         try:
+            # 退出时一并结束本程序拉起的 scrcpy 控制窗口，避免留下孤儿进程继续控制手机
+            if self.backend.proc is not None and self.backend.proc.poll() is None:
+                self.backend.stop_scrcpy()
+        except Exception:
+            pass
+        try:
             if self._tray is not None:
                 self._tray.stop()
                 self._tray = None
@@ -284,7 +305,7 @@ class App(tk.Tk):
         has_history = bool(core.saved_devices(self.cfg))
         if has_tools and has_history:
             self.cfg["onboarding_done"] = True
-            core.save_config(self.cfg)
+            self._save_config()
             return
         self.show_onboarding(reopen=False)
 
@@ -316,7 +337,7 @@ class App(tk.Tk):
         def close():
             if not self.cfg.get("onboarding_done"):
                 self.cfg["onboarding_done"] = True
-                core.save_config(self.cfg)
+                self._save_config()
             win.destroy()
 
         bar = ttk.Frame(wrap)
@@ -860,6 +881,11 @@ class App(tk.Tk):
             self.v_autostart.set(installed)
         self._refresh_control_label()
 
+        # 定期静默轮询设备列表（约每 7.5 秒），插拔数据线或手机授权后界面状态能自动更新
+        self._tick_count += 1
+        if self._tick_count % 5 == 0 and not self.busy and not self._devices_polling:
+            self._poll_devices()
+
         dev = next((d for d in self.devices if d["serial"] == self.selected_serial), None)
         if dev and dev["state"] == "device":
             self.header_status_var.set(f"已连接（{'无线' if dev['wifi'] else 'USB'}）")
@@ -871,6 +897,28 @@ class App(tk.Tk):
             self.header_status_var.set("未连接设备")
             self.header_status_label.configure(bg="#f3f4f6", fg="#6b7280")
         self.after(1500, self._status_tick)
+
+    def _poll_devices(self) -> None:
+        self._devices_polling = True
+
+        def work():
+            try:
+                devs = self.backend.list_devices(quiet=True)
+            except Exception as e:
+                self.backend.log(f"轮询设备状态失败: {e}", "WARN")
+                devs = None
+            self.ui_q.put(lambda: self._on_polled_devices(devs))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_polled_devices(self, devs) -> None:
+        self._devices_polling = False
+        if devs is None:
+            return
+        def sig(items):
+            return [(d["serial"], d["state"], d["model"], d["wifi"]) for d in items]
+        if sig(devs) != sig(self.devices):
+            self._render_devices(devs, False)
 
     # ------------------------------------------------------------------ 参数同步
     def _on_preset_change(self) -> None:
@@ -889,14 +937,14 @@ class App(tk.Tk):
             "record_on_start": bool(self.v_record.get()),
             "video_codec": self.codec.get(),
         })
-        core.save_config(self.cfg)
+        self._save_config()
         if log_change:
             self._log("画面参数已保存")
 
     def _toggle_daemon_enabled(self) -> None:
         want = bool(self.v_daemon_on.get())
         self.cfg["watchdog_enabled"] = want
-        core.save_config(self.cfg)
+        self._save_config()
         self.status_var.set("状态：正在启动后台守护…" if want else "状态：正在停止后台守护…")
 
         def work():
@@ -916,7 +964,7 @@ class App(tk.Tk):
             self.cfg["watchdog_interval"] = max(5, int(self.watchdog_interval.get()))
         except Exception:
             self.cfg["watchdog_interval"] = 10
-        core.save_config(self.cfg)
+        self._save_config()
         self._log(f"重连参数已更新：间隔 {self.cfg['watchdog_interval']} 秒，"
                   f"自动拉起投屏={'开' if self.cfg['auto_relaunch_scrcpy'] else '关'}，"
                   f"关闭主窗口最小化到托盘={'开' if self.cfg['minimize_to_tray'] else '关'}")
@@ -1000,6 +1048,9 @@ class App(tk.Tk):
         else:
             self.status_var.set("状态：未检测到设备（可插 USB，或在『自动重连』开启后台守护等待无线）")
             self.current_var.set("尚未连接手机")
+            for key in ("型号", "Android 版本", "分辨率", "电量", "连接方式"):
+                self.overview_vars[key].set("—")
+            self.overview_vars["记忆无线地址"].set(self._remembered_text())
         self._render_saved_devices()
 
     def _on_select_device(self, _event=None) -> None:
@@ -1012,7 +1063,7 @@ class App(tk.Tk):
             self.cfg["serial"] = self.selected_serial
             if ":" in self.selected_serial:
                 core.remember_device(self.cfg, self.selected_serial, model=str(item[1] or ""))
-            core.save_config(self.cfg)
+            self._save_config()
             link = str(item[3]) if len(item) > 3 else ""
             self.current_var.set(f"{item[1] or 'Android 设备'} · {item[0]}（{item[2]} / {link}）")
 
@@ -1061,7 +1112,7 @@ class App(tk.Tk):
                 self.cfg["last_wifi_addr"] = wifi[0]["serial"]
                 self.cfg["serial"] = wifi[0]["serial"]
                 core.remember_device(self.cfg, wifi[0]["serial"], model=wifi[0].get("model", ""))
-                core.save_config(self.cfg)
+                self._save_config()
                 self.backend.log(f"已复用无线设备：{wifi[0]['serial']}", "OK")
                 return True, "已复用无线连接"
             addr = self.cfg.get("last_wifi_addr") or (
@@ -1073,7 +1124,7 @@ class App(tk.Tk):
                     self.selected_serial = addr
                     self.cfg["serial"] = addr
                     core.remember_device(self.cfg, addr)
-                    core.save_config(self.cfg)
+                    self._save_config()
                     self.backend.log(f"已通过记忆地址连接：{addr}", "OK")
                     return True, f"已连接 {addr}"
                 self.backend.log("记忆地址暂不可达，尝试 USB 兜底", "WARN")
@@ -1104,28 +1155,35 @@ class App(tk.Tk):
             messagebox.showinfo("连接未完成", msg, parent=self)
 
     def enable_wireless_simple(self) -> None:
-        usb = next((d for d in self.devices if not d["wifi"] and d["state"] == "device"), None)
-        unauth = next((d for d in self.devices if not d["wifi"] and d["state"] == "unauthorized"), None)
-        if not usb:
-            if unauth:
-                self.selected_serial = unauth["serial"]
-                messagebox.showinfo("待手机授权", "已检测到手机，但还没允许 USB 调试。请在手机弹窗勾选「始终允许」并点允许后再试。", parent=self)
-            else:
-                messagebox.showinfo("请连接 USB", "USB 激活无线需要先插一次 USB 数据线（仅这一次用于开启无线端口）。\n若手机已在 Wi-Fi 在线，可直接点「自动连接」。", parent=self)
-            return
-        serial = usb["serial"]
-        self.selected_serial = serial
-        self.status_var.set("状态：正在通过 USB 开启无线…")
-
+        # 现场查询一次 USB 设备，避免使用缓存列表：刚插线或刚完成授权时缓存可能还是空的
         def work():
-            ok, ip = self.backend.enable_wireless(serial)
-            return ok, ip
+            devs = self.backend.list_devices()
+            usb = next((d for d in devs if not d["wifi"] and d["state"] == "device"), None)
+            if usb:
+                ok, ip = self.backend.enable_wireless(usb["serial"])
+                return {"kind": "done", "ok": ok, "ip": ip, "serial": usb["serial"]}
+            unauth = next((d for d in devs if not d["wifi"] and d["state"] == "unauthorized"), None)
+            if unauth:
+                return {"kind": "unauth", "serial": unauth["serial"]}
+            return {"kind": "no_usb"}
 
         def done(res):
-            ok, ip = res if isinstance(res, tuple) else (False, "")
+            if not isinstance(res, dict):
+                self.status_var.set("状态：检查 USB 设备失败")
+                return
+            if res["kind"] == "unauth":
+                self.selected_serial = res["serial"]
+                self.status_var.set("状态：USB 设备待授权")
+                messagebox.showinfo("待手机授权", "已检测到手机，但还没允许 USB 调试。请在手机弹窗勾选「始终允许」并点允许后再试。", parent=self)
+                return
+            if res["kind"] == "no_usb":
+                self.status_var.set("状态：未检测到 USB 设备")
+                messagebox.showinfo("请连接 USB", "USB 激活无线需要先插一次 USB 数据线（仅这一次用于开启无线端口）。\n若手机已在 Wi-Fi 在线，可直接点「自动连接」。", parent=self)
+                return
+            self.selected_serial = res["serial"]
             self.overview_vars["记忆无线地址"].set(self._remembered_text())
-            if ok:
-                self.status_var.set(f"状态：无线已激活 {ip}（现在可以拔线）")
+            if res["ok"]:
+                self.status_var.set(f"状态：无线已激活 {res['ip']}（现在可以拔线）")
             else:
                 self.status_var.set("状态：USB 激活无线失败")
                 messagebox.showwarning("激活失败", "未能通过 USB 开启无线端口。\n请确认手机已连接 Wi-Fi、允许了 USB 调试；详情可点左下角「运行日志」查看。", parent=self)
@@ -1163,7 +1221,7 @@ class App(tk.Tk):
                     self.cfg.update({"wifi_ip": ip, "wifi_port": int(port), "last_wifi_addr": addr, "serial": addr})
                     self.selected_serial = addr
                     core.remember_device(self.cfg, addr)
-                    core.save_config(self.cfg)
+                    self._save_config()
                     self.backend.log(f"已连接：{addr}", "OK")
                 else:
                     self.backend.log(f"连接失败：{out or err}", "ERROR")
@@ -1222,7 +1280,7 @@ class App(tk.Tk):
         self.cfg["last_wifi_addr"] = ""
         self.cfg["wifi_ip"] = ""
         self.cfg["saved_devices"] = []
-        core.save_config(self.cfg)
+        self._save_config()
         self.overview_vars["记忆无线地址"].set("未保存")
         self._render_saved_devices()
         self._log("已清除记忆的无线地址与已保存设备列表")
@@ -1292,7 +1350,7 @@ class App(tk.Tk):
     def _remember_local_dir(self, path: str) -> None:
         if path and os.path.isdir(path):
             self.cfg["last_local_dir"] = path
-            core.save_config(self.cfg)
+            self._save_config()
 
     def jump_remote(self, path: str) -> None:
         self.remote_path_var.set(path)
@@ -1314,7 +1372,7 @@ class App(tk.Tk):
             norm = "/" + norm
         self.remote_path_var.set(norm)
         self.cfg["remote_path"] = norm
-        core.save_config(self.cfg)
+        self._save_config()
         self.remote_status_var.set(f"正在读取 {norm} …")
 
         def work():
@@ -1547,6 +1605,8 @@ class App(tk.Tk):
                 return
         self.overview_vars["记忆无线地址"].set(self._remembered_text())
         if self._info_busy:
+            # 上一次设备信息查询还在进行：记下待刷新标记，完成后按当前选中设备重新查询
+            self._info_pending = True
             return
         self._info_busy = True
 
@@ -1556,17 +1616,22 @@ class App(tk.Tk):
             except Exception as e:
                 self.backend.log(f"读取设备信息异常: {e}", "ERROR")
                 rows = None
-            self.ui_q.put(lambda: self._apply_device_info(rows))
+            self.ui_q.put(lambda: self._apply_device_info(rows, serial))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_device_info(self, rows) -> None:
+    def _apply_device_info(self, rows, serial: str | None = None) -> None:
         self._info_busy = False
-        for key, value in (rows or []):
-            if key in self.info_vars:
-                self.info_vars[key].set(value)
-            if key in self.overview_vars:
-                self.overview_vars[key].set(value)
+        # 查询返回时若用户已切换到别的设备，丢弃这份过期结果
+        if serial is not None and serial == self.selected_serial:
+            for key, value in (rows or []):
+                if key in self.info_vars:
+                    self.info_vars[key].set(value)
+                if key in self.overview_vars:
+                    self.overview_vars[key].set(value)
+        if self._info_pending:
+            self._info_pending = False
+            self.refresh_device_info(silent=True)
 
     def check_inject(self) -> None:
         serial = self._require_serial()
@@ -1721,6 +1786,8 @@ class App(tk.Tk):
         self.cfg = new_cfg
         self.backend.cfg = new_cfg
         core.save_config(new_cfg)
+        # 导入即重置本地基准快照，避免把导入前的旧值误判为“未改动”而回填
+        self._cfg_base = dict(new_cfg)
         self.selected_serial = str(new_cfg.get("serial") or self.selected_serial)
         self.v_no_audio.set(bool(new_cfg.get("no_audio", True)))
         self.v_screen_off.set(bool(new_cfg.get("turn_screen_off", False)))
@@ -1741,6 +1808,8 @@ class App(tk.Tk):
         self.v_tray.set(bool(new_cfg.get("minimize_to_tray", True)))
         self.remote_path_var.set(str(new_cfg.get("remote_path") or "/sdcard/Download/"))
         self.overview_vars["记忆无线地址"].set(self._remembered_text())
+        # 导入的配置可能修改了 adb/scrcpy/vendor 路径，立即重新定位工具链
+        self._refresh_tool_status()
         self._render_saved_devices()
 
     # ------------------------------------------------------------------ 多设备记忆
@@ -1772,7 +1841,7 @@ class App(tk.Tk):
             if ok:
                 core.set_active_addr(self.cfg, addr)
                 core.remember_device(self.cfg, addr)
-                core.save_config(self.cfg)
+                self._save_config()
                 self.selected_serial = addr
                 self.backend.log(f"已连接到已保存设备：{addr}", "OK")
             else:
@@ -1799,7 +1868,7 @@ class App(tk.Tk):
             self.cfg["last_wifi_addr"] = ""
             self.cfg["wifi_ip"] = ""
             self.cfg["serial"] = ""
-        core.save_config(self.cfg)
+        self._save_config()
         self.backend.log(f"已删除已保存设备：{addr}", "INFO")
         self._render_saved_devices()
         self.overview_vars["记忆无线地址"].set(self._remembered_text())
@@ -1819,7 +1888,7 @@ class App(tk.Tk):
             self._log(f"无法打开目录 {path}: {e}", "WARN")
 
 
-DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.4 · 通用 Android）
+DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.5 · 通用 Android）
 
 一、界面结构
 左侧为 6 个功能页 +「使用说明」「运行日志」；顶部右侧显示当前设备连接状态，底部状态栏显示当前操作进度。

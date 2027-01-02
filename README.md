@@ -14,7 +14,7 @@
 
 底层基于 [ADB](https://developer.android.com/tools/adb) 与 [scrcpy](https://github.com/Genymobile/scrcpy)：**免 Root、手机端无需安装 App**，适配任意可开启 USB 调试的 Android 手机（不绑定品牌或机型）。
 
-> 当前版本：v2.1.4 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
+> 当前版本：v2.1.5 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
 
 ---
 
@@ -63,8 +63,8 @@ v2.1.0 改为**左侧导航栏 + 独立工作页**布局：每页只聚焦一类
 
 打开仓库的 [Releases 页面](https://github.com/klwmx/PhoneRemote/releases/latest)，按喜好二选一：
 
-- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.4-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
-- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.4-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
+- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.5-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
+- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.5-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
 2. 首次使用：进入左侧 **设备与工具** 页，点 **一键准备 / 更新工具链**，程序会自动下载 scrcpy / adb（到 exe 同级的 `tools/`）和剪贴板助手（到 `vendor/`）并校验哈希。
 3. 配置、日志、截图等都会保存在 **exe 所在目录**（`config.json`、`logs/`、`tools/`、`vendor/`）；后台守护与登录自启直接复用 `PhoneRemote.exe --watchdog`，不依赖本机 Python。
 4. 如果 Windows SmartScreen 提示「未知发布者」（开源个人项目未购买代码签名证书的常见提示），点「更多信息」→「仍要运行」即可；也可核对 Releases 页面提供的 SHA256。
