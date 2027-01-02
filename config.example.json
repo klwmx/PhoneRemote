@@ -14,6 +14,7 @@
   "legacy_paste": false,
   "clipboard_autosync": true,
   "record_on_start": false,
+  "adaptive_bitrate": true,
   "watchdog_enabled": true,
   "watchdog_interval": 10,
   "auto_tcpip_cooldown": 300,

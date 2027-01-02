@@ -32,7 +32,7 @@ import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 # 关闭 adb server 的 mDNS 自动发现扫描（ADB_MDNS=0 由本进程传给所有 adb 子进程）。

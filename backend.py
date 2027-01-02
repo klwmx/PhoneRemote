@@ -39,7 +39,9 @@ def _build_tar(local_paths: list[str]) -> str:
     """
     fd, tar_path = tempfile.mkstemp(suffix=".tar", prefix="phoneremote_")
     os.close(fd)
-    with tarfile.open(tar_path, "w") as tf:  # "w" 即未压缩 tar
+    # USTAR 格式：Android 设备端 toybox tar 兼容性最好（默认 PAX 的扩展头在部分机型上不可靠）；
+    # 路径超长导致 USTAR 打包失败时会抛异常，由调用方回退到逐文件 push
+    with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tf:
         for src in local_paths:
             tf.add(src, arcname=os.path.basename(src.rstrip("\\/")))
     return tar_path
@@ -472,7 +474,8 @@ class AdbBackend:
         cmd = [self.adb, "-s", serial, "exec-in", f"tar -x -C {self.shell_quote(remote_dir)}"]
         try:
             with open(tar_path, "rb") as fin:
-                p = subprocess.Popen(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                p = subprocess.Popen(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     creationflags=core.NO_WINDOW)
                 out, err = p.communicate(timeout=600)
         except subprocess.TimeoutExpired:
             try:

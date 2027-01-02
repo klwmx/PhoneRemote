@@ -2035,7 +2035,7 @@ class App(tk.Tk):
             self._log(f"无法打开目录 {path}: {e}", "WARN")
 
 
-DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.5 · 通用 Android）
+DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.6 · 通用 Android）
 
 一、界面结构
 左侧为 6 个功能页 +「使用说明」「运行日志」；顶部右侧显示当前设备连接状态，底部状态栏显示当前操作进度。
