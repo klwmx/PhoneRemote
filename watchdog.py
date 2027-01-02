@@ -29,11 +29,7 @@ import core
 def log(msg: str, level: str = "INFO") -> None:
     core.ensure_log_dirs()
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
-    try:
-        with open(os.path.join(core.LOG_DIR, "watchdog.log"), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception:
-        pass
+    core.append_log_line(os.path.join(core.LOG_DIR, "watchdog.log"), line)
 
 
 def run_adb(adb: str, args: list[str], timeout: int = 12) -> tuple[int, str, str]:
@@ -103,9 +99,13 @@ def try_connect(adb: str, addr: str, cfg: dict) -> bool:
     return False
 
 
-def device_title(adb: str, serial: str) -> str:
+def device_model(adb: str, serial: str) -> str:
     _, out, _ = run_adb(adb, ["-s", serial, "shell", "getprop", "ro.product.model"], timeout=8)
-    model = out.splitlines()[0].strip() if out else ""
+    return out.splitlines()[0].strip() if out else ""
+
+
+def device_title(adb: str, serial: str) -> str:
+    model = device_model(adb, serial)
     return f"{core.APP_NAME} - {model}" if model else core.APP_NAME
 
 
@@ -179,10 +179,8 @@ def try_usb_tcpip_recovery(adb: str, usb: str, ip: str, port: str, cfg: dict,
             connected = True
             break
     if connected:
-        cfg["wifi_ip"] = fresh_ip
-        cfg["wifi_port"] = int(port) if str(port).isdigit() else 5555
-        cfg["last_wifi_addr"] = cand
-        cfg["serial"] = cand
+        core.set_active_addr(cfg, cand)
+        core.remember_device(cfg, cand, model=device_model(adb, usb), serial=usb)
         try:
             core.save_config(cfg)
         except Exception as e:
@@ -211,6 +209,22 @@ def check_once(cfg: dict, verbose: bool = False) -> bool:
         if try_connect(adb, addr, cfg):
             return True
 
+    # 多设备：当前设备不可达时，依次尝试其它已保存设备的无线地址；连上后自动切换活动设备
+    for dev in core.saved_devices(cfg):
+        other = dev["addr"]
+        if not other or other == addr or other in tried:
+            continue
+        tried.add(other)
+        if is_online(adb, other) or try_connect(adb, other, cfg):
+            core.set_active_addr(cfg, other)
+            core.remember_device(cfg, other, dev.get("model", ""), dev.get("serial", ""))
+            try:
+                core.save_config(cfg)
+            except Exception as e:
+                log(f"回写切换设备配置失败: {e}", "WARN")
+            log(f"当前设备不可达，已切换到已保存设备：{other}", "OK")
+            return True
+
     # 兜底：手机若插着 USB，直接读手机当前 IP，应对换 IP 导致的记忆地址失效
     usb = usb_online_serial(adb)
     if usb:
@@ -221,10 +235,8 @@ def check_once(cfg: dict, verbose: bool = False) -> bool:
             if cand not in tried:
                 log(f"通过 USB 读取到手机当前 WLAN IP（{cand}），尝试连接…", "INFO")
                 if try_connect(adb, cand, cfg):
-                    cfg["wifi_ip"] = ip
-                    cfg["wifi_port"] = int(port) if port.isdigit() else 5555
-                    cfg["last_wifi_addr"] = cand
-                    cfg["serial"] = cand
+                    core.set_active_addr(cfg, cand)
+                    core.remember_device(cfg, cand, model=device_model(adb, usb), serial=usb)
                     try:
                         core.save_config(cfg)
                     except Exception as e:

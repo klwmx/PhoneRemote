@@ -4,11 +4,17 @@
 [![Release Build](https://github.com/klwmx/PhoneRemote/actions/workflows/release.yml/badge.svg)](https://github.com/klwmx/PhoneRemote/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+**简体中文** ｜ [English](README_EN.md)
+
+![界面速览：连接设备、投屏控制、文件管理、剪贴板、自动重连、设备与工具](docs/images/demo-tour.gif)
+
+> 上图为演示数据下的 6 页界面速览动图（约 10 秒循环）。
+
 **用 Windows 电脑远程控制 Android 手机**：实时画面、鼠标触控、键盘输入、剪贴板双向同步、文件传输、APK 安装、截图录屏、通知快照，以及断线自动重连与登录自启。全部功能都可以在图形界面中完成，无需命令行操作。
 
 底层基于 [ADB](https://developer.android.com/tools/adb) 与 [scrcpy](https://github.com/Genymobile/scrcpy)：**免 Root、手机端无需安装 App**，适配任意可开启 USB 调试的 Android 手机（不绑定品牌或机型）。
 
-> 当前版本：v2.1.3 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
+> 当前版本：v2.1.4 · 平台：Windows 10/11 · Python 3.9+ · 许可证：MIT
 
 ---
 
@@ -23,13 +29,16 @@
 | 录屏 | 启动控制时录制 MP4 | 在「投屏控制」勾选「同时录制 MP4」后，随控制窗口自动录制到 `logs/recordings/` |
 | 剪贴板 | 双向同步 | scrcpy 原生同步（手机→电脑自动；电脑→手机在控制窗口按 `Ctrl+V`）；可选 adb-clip 独立读写兜底 |
 | 文件 | 推送 / 拉取 / 浏览 | 可多选推送、远程目录浏览与双击进入、拉取到本地；支持 APK 安装 |
+| 多设备 | 已保存设备记忆与切换 | 成功连接过的无线设备自动记住（型号 + 地址）；连接页可一键连接或删除，当前设备不可达时守护会自动尝试其它已保存设备 |
+| 桌面体验 | 系统托盘最小化 | 关闭主窗口默认收进系统托盘继续后台运行，托盘右键可退出；可在「自动重连」页关闭；首次使用提供 3 步新手引导 |
+| 配置迁移 | 导出 / 导入 JSON | 「设备与工具」页一键导出 `config.json`（自动去除内部运行字段），换机或重装后导入即可恢复设置 |
 | 通知 | 快照查看与保存 | 读取 `dumpsys notification`，受 Android 9+ 隐私策略限制 |
 | 设备信息 | 型号、系统、分辨率、电量、IP 等 | 一键刷新；支持输入注入权限检测与环境自检、诊断报告导出 |
 | 守护 | 断线自动重连 + 插线无感恢复（单一后台服务） | 一个开关控制后台守护；手机换 IP 自动读取最新地址；手机重启导致 5555 关闭时插 USB 线自动补开端口恢复（5 分钟冷却防抖） |
 | 更新 | 在线更新检测（无需服务器） | 通过 GitHub 公开 Releases API 检查新版；状态栏按钮提示，启动静默检测一次，失败不打扰，点击跳转 Release 下载页 |
 | 自启 | 登录 Windows 自动启动守护 | 界面勾选即可写入 / 移除当前用户启动项，无需改注册表 |
 | 快捷按键 | 8 个常用手机按键 | 返回 / 主页 / 最近任务 / 亮屏息屏 / 展开通知栏 / 横竖屏切换 / 音量±，直接作用于手机 |
-| 工具链 | 一键准备 scrcpy 与 adb-clip | 镜像优先、GitHub 直连兜底；scrcpy 自动校验官方 SHA256；一个按钮同时备齐 |
+| 工具链 | 一键准备 scrcpy 与 adb-clip | 镜像优先、GitHub 直连兜底；scrcpy 与 adb-clip 使用内置固定 SHA256 校验，防镜像篡改；一个按钮同时备齐 |
 
 ## 界面概览
 
@@ -54,8 +63,8 @@ v2.1.0 改为**左侧导航栏 + 独立工作页**布局：每页只聚焦一类
 
 打开仓库的 [Releases 页面](https://github.com/klwmx/PhoneRemote/releases/latest)，按喜好二选一：
 
-- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.3-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
-- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.3-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
+- **zip 绿色版（推荐日常用，启动快，约 1~2 秒出窗口）**：下载 `PhoneRemote-2.1.4-windows-x64-portable.zip`，右键「全部解压缩」后进入 `PhoneRemote` 文件夹，双击 `PhoneRemote.exe`。
+- **单文件 exe 版（免解压）**：下载 `PhoneRemote-2.1.4-windows-x64.exe`，放到任意固定目录双击即可。单文件版每次启动会先自解压运行时到临时目录，首次或杀毒扫描时可能需要等待 8~15 秒才会出现窗口，属正常现象。
 2. 首次使用：进入左侧 **设备与工具** 页，点 **一键准备 / 更新工具链**，程序会自动下载 scrcpy / adb（到 exe 同级的 `tools/`）和剪贴板助手（到 `vendor/`）并校验哈希。
 3. 配置、日志、截图等都会保存在 **exe 所在目录**（`config.json`、`logs/`、`tools/`、`vendor/`）；后台守护与登录自启直接复用 `PhoneRemote.exe --watchdog`，不依赖本机 Python。
 4. 如果 Windows SmartScreen 提示「未知发布者」（开源个人项目未购买代码签名证书的常见提示），点「更多信息」→「仍要运行」即可；也可核对 Releases 页面提供的 SHA256。
@@ -130,8 +139,9 @@ python scripts/build_exe.py --all
 
 ## 后台守护与登录自启
 
-- **统一后台守护**：「自动重连」页只有一个主开关控制独立后台守护进程，关闭主界面后仍生效，不再区分界面内与后台两套重连。
-- **智能换 IP 重连**：守护先试记忆无线地址；失败时若检测到手机通过 USB 在线，会自动读取手机当前 WLAN IP 重连，并把新地址写回配置。
+- **统一后台守护**：「自动重连」页只有一个主开关控制独立后台守护进程，关闭主界面（最小化到托盘）后仍生效，不再区分界面内与后台两套重连。
+- **智能换 IP 重连**：守护先试记忆无线地址；失败时依次尝试其它已保存设备，仍无果且检测到手机通过 USB 在线时，会自动读取手机当前 WLAN IP 重连，并把新地址写回配置。
+- **插线无感恢复**：手机重启导致 5555 端口关闭时，插上 USB 线守护会自动补执行 `adb tcpip` 并重连无线（默认 5 分钟冷却防抖）。
 - **登录自启**：勾选「登录 Windows 时自动启动后台守护」即可写入当前用户启动项 `PhoneRemoteWatchdog.bat`，取消勾选即移除。
 - 命令行等价入口（脚本或排错用）：
 
@@ -174,6 +184,8 @@ PhoneRemote/
 ├─ backend.py               ADB 后端（连接、scrcpy、剪贴板、文件、快捷按键、诊断）
 ├─ core.py                  配置、工具链定位与下载、自启、守护控制、Win32 剪贴板
 ├─ watchdog.py              后台无线守护（命令行 + 被界面调用）
+├─ tray.py                  Windows 系统托盘图标（纯 ctypes，无第三方依赖）
+├─ scripts/                 一键打包脚本 build_exe.py 与白名单源码同步 sync_to_dir.py
 ├─ start_phone_remote.bat   主启动器（ASCII 文件名）
 ├─ 启动PhoneRemote.bat      同一启动器的中文别名
 ├─ watchdog_start.bat       后台守护启动（命令行备用）
@@ -181,6 +193,8 @@ PhoneRemote/
 ├─ config.example.json      配置示例（首次运行自动生成 config.json）
 ├─ tests/test_offline.py    离线单元测试（不依赖真机）
 ├─ docs/使用说明.md          详细使用手册
+├─ docs/images/             README 演示动图、界面截图与 Social 预览图
+├─ README_EN.md             英文说明（English README）
 ├─ config.json              运行时生成，已被 .gitignore 忽略
 ├─ python_path.txt          可选，指定 python.exe 路径，已被忽略
 ├─ logs/                    日志、截图、录屏、通知快照，已被忽略
@@ -202,7 +216,10 @@ PhoneRemote/
 | `clipboard_autosync` | `true` | scrcpy 剪贴板自动同步 |
 | `record_on_start` | `false` | 启动控制时同时录制 MP4 |
 | `watchdog_enabled` / `watchdog_interval` | `true` / `10` | 自动重连开关与间隔（秒，最小 5） |
+| `auto_tcpip_cooldown` | `300` | 无线断开后经 USB 自动开启 5555 的冷却秒数（防抖） |
 | `auto_relaunch_scrcpy` | `false` | 无线恢复后自动拉起控制窗口 |
+| `saved_devices` | `[]` | 多设备记忆列表：`[{"addr": "IP:端口", "model": "...", "serial": "..."}]` |
+| `minimize_to_tray` / `onboarding_done` | `true` / `false` | 关闭主窗口是否最小化到托盘；是否已看过首次运行引导 |
 | `push_target` / `remote_path` / `last_local_dir` | `/sdcard/Download/` 等 | 文件推送目标、远程浏览路径、本地默认目录 |
 | `adb_override` / `tool_dir` / `vendor_dir` | 空 | 高级：自定义 adb、工具或助手目录 |
 
@@ -228,7 +245,7 @@ python -m py_compile core.py watchdog.py phone_remote.py
 python tests\test_offline.py
 ```
 
-离线测试通过桩后端覆盖 scrcpy 参数组装、设备解析、无线激活 / 配对、远程目录解析、设备信息采集等逻辑，不依赖真实手机；真机验证需连接一台已授权调试的 Android 手机。
+离线测试（共 39 项）通过桩后端覆盖 scrcpy 参数组装、设备解析、无线激活 / 配对、远程目录解析、设备信息采集、自动 tcpip 恢复、在线更新检测、PID 身份校验、固定 SHA256 校验、多设备记忆与守护切换、日志轮转、配置导出 / 导入、白名单同步脚本等逻辑，不依赖真实手机；真机验证需连接一台已授权调试的 Android 手机。
 
 ## 隐私与合规
 
@@ -252,4 +269,6 @@ python tests\test_offline.py
 
 ## English Overview
 
-**PhoneRemote** is a Windows desktop GUI for controlling Android phones over ADB + scrcpy. It supports wireless-first connections (USB activation or Android 11+ wireless debugging pairing) with USB fallback, live screen with mouse and keyboard control, bidirectional clipboard sync, file transfer and APK installs, screenshots and MP4 recording, notification snapshots, device diagnostics, automatic reconnection daemon, and Windows logon autostart. No root and no phone-side app installation required. All features are available from the Tkinter GUI; only the Python standard library is needed. The scrcpy/adb toolchain can be downloaded and SHA-256 verified from within the app. Requires Windows 10/11 and Python 3.9+.
+**PhoneRemote** is a Windows desktop GUI for controlling Android phones over ADB + scrcpy. It supports wireless-first connections (USB activation or Android 11+ wireless debugging pairing) with USB fallback, live screen with mouse and keyboard control, bidirectional clipboard sync, file transfer and APK installs, screenshots and MP4 recording, notification snapshots, device diagnostics, multi-device memory, automatic reconnection daemon (with USB plug-in tcpip recovery), tray minimization, config export/import, and Windows logon autostart. No root and no phone-side app installation required. All features are available from the Tkinter GUI; only the Python standard library is needed. The scrcpy/adb toolchain can be downloaded and pinned-SHA-256 verified from within the app. Requires Windows 10/11 and Python 3.9+.
+
+See **[README_EN.md](README_EN.md)** for the full English documentation.

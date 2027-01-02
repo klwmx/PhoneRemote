@@ -37,9 +37,7 @@ class AdbBackend:
         line = f"[{core.now_str()}] [{level}] {msg}"
         self.q.put(line)
         try:
-            os.makedirs(core.LOG_DIR, exist_ok=True)
-            with open(os.path.join(core.LOG_DIR, "phone_remote.log"), "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+            core.append_log_line(os.path.join(core.LOG_DIR, "phone_remote.log"), line)
         except Exception:
             pass
 
@@ -168,12 +166,12 @@ class AdbBackend:
             if ok:
                 break
         if ok:
-            self.cfg["wifi_ip"] = ip
-            self.cfg["wifi_port"] = port
-            self.cfg["last_wifi_addr"] = f"{ip}:{port}"
-            self.cfg["serial"] = f"{ip}:{port}"
+            addr = f"{ip}:{port}"
+            model = self.get_prop(serial, "ro.product.model")
+            core.set_active_addr(self.cfg, addr)
+            core.remember_device(self.cfg, addr, model=model, serial=serial)
             core.save_config(self.cfg)
-            self.log(f"无线连接已建立：{ip}:{port}，现在可以拔掉 USB 数据线", "OK")
+            self.log(f"无线连接已建立：{addr}，现在可以拔掉 USB 数据线", "OK")
         else:
             self.log(f"无线连接失败：{out or err}", "ERROR")
         return ok, ip
@@ -186,12 +184,11 @@ class AdbBackend:
         rc, out, err = self.run(["connect", f"{host}:{connect_port}"], timeout=20)
         ok = self._connect_ok(out)
         if ok:
-            self.cfg["wifi_ip"] = host
-            self.cfg["wifi_port"] = int(connect_port) if str(connect_port).isdigit() else 5555
-            self.cfg["last_wifi_addr"] = f"{host}:{self.cfg['wifi_port']}"
-            self.cfg["serial"] = self.cfg["last_wifi_addr"]
+            addr = f"{host}:{connect_port if str(connect_port).isdigit() else 5555}"
+            core.set_active_addr(self.cfg, addr)
+            core.remember_device(self.cfg, addr)
             core.save_config(self.cfg)
-            self.log(f"无线调试配对并连接成功：{self.cfg['last_wifi_addr']}", "OK")
+            self.log(f"无线调试配对并连接成功：{addr}", "OK")
         else:
             self.log(f"配对成功但连接失败：{out or err}", "ERROR")
         return ok

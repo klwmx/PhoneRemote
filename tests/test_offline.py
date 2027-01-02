@@ -134,6 +134,7 @@ class BackendStubTests(unittest.TestCase):
         self.assertEqual(ip, "192.168.1.23")
         self.assertEqual(cfg["last_wifi_addr"], "192.168.1.23:5555")
         self.assertEqual(cfg["serial"], "192.168.1.23:5555")
+        self.assertIn("192.168.1.23:5555", [d["addr"] for d in core.saved_devices(cfg)])
 
     def test_enable_wireless_failure(self):
         cfg = cfg_set()
@@ -616,6 +617,89 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(attempts["n"], 3)
         self.assertEqual(cfg["last_wifi_addr"], "192.168.1.23:5555")
+
+
+class V214FeatureTests(unittest.TestCase):
+    def test_log_rotation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "app.log")
+            for i in range(12):
+                core.append_log_line(p, f"line-{i}-" + "x" * 20, max_bytes=40, backups=2)
+            self.assertTrue(os.path.isfile(p + ".1"))
+            self.assertTrue(os.path.isfile(p + ".2"))
+            # 主文件不会随写入次数线性增长（超过阈值后即轮转，仅保留最近几行）
+            self.assertLess(os.path.getsize(p), 90)
+            with open(p, encoding="utf-8") as f:
+                self.assertIn("line-11", f.read())
+
+    def test_config_export_import_roundtrip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "cfg.json")
+            cfg = cfg_set(serial="192.168.1.7:5555", wifi_port=5556)
+            cfg["_internal"] = 123
+            core.export_config(cfg, p)
+            with open(p, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.assertNotIn("_internal", raw)
+            self.assertEqual(raw["wifi_port"], 5556)
+
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"serial": "192.168.1.9:5555", "max_fps": 60, "_x": 1}, f)
+            merged = core.import_config(p)
+            self.assertEqual(merged["serial"], "192.168.1.9:5555")
+            self.assertEqual(merged["max_fps"], 60)
+            self.assertEqual(merged["wifi_port"], 5555)       # 缺省字段用默认值补齐
+            self.assertNotIn("_x", merged)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[1, 2, 3]")
+            with self.assertRaises(ValueError):
+                core.import_config(p)
+
+    def test_saved_devices_multi_device(self):
+        cfg = cfg_set()
+        cfg["last_wifi_addr"] = "192.168.1.5:5555"
+        # 旧配置兼容：没有 saved_devices 时把当前记忆地址视为一台已保存设备
+        self.assertEqual([d["addr"] for d in core.saved_devices(cfg)], ["192.168.1.5:5555"])
+        core.remember_device(cfg, "192.168.1.6:5555", model="BON_AL00", serial="USB1")
+        addrs = [d["addr"] for d in core.saved_devices(cfg)]
+        self.assertEqual(addrs, ["192.168.1.5:5555", "192.168.1.6:5555"])
+        core.remember_device(cfg, "192.168.1.6:5555", model="NEW_MODEL")
+        self.assertEqual(len(core.saved_devices(cfg)), 2)
+        self.assertEqual(core.saved_devices(cfg)[1]["model"], "NEW_MODEL")
+        core.set_active_addr(cfg, "192.168.1.6:5556")
+        self.assertEqual((cfg["wifi_ip"], cfg["wifi_port"], cfg["last_wifi_addr"], cfg["serial"]),
+                         ("192.168.1.6", 5556, "192.168.1.6:5556", "192.168.1.6:5556"))
+        core.forget_device(cfg, "192.168.1.5:5555")
+        self.assertEqual([d["addr"] for d in core.saved_devices(cfg)], ["192.168.1.6:5555"])
+
+    def test_watchdog_switches_to_other_saved_device(self):
+        cfg = cfg_set(last_wifi_addr="192.168.1.50:5555", wifi_ip="192.168.1.50", wifi_port=5555)
+        cfg["saved_devices"] = [
+            {"addr": "192.168.1.50:5555", "model": "", "serial": ""},
+            {"addr": "192.168.1.88:5555", "model": "PIXEL", "serial": ""},
+        ]
+        saved = []
+        with mock.patch.object(wd.core, "find_adb", return_value="/fake/adb"), \
+             mock.patch.object(wd.core, "save_config", side_effect=lambda c: saved.append(dict(c))), \
+             mock.patch.object(wd, "is_online", side_effect=lambda adb, s: False), \
+             mock.patch.object(wd, "usb_online_serial", return_value=""), \
+             mock.patch.object(wd, "try_connect", side_effect=lambda adb, a, c: a == "192.168.1.88:5555"), \
+             mock.patch.object(wd, "run_adb", return_value=(0, "", "")):
+            ok = wd.check_once(cfg, verbose=False)
+        self.assertTrue(ok)
+        self.assertEqual((cfg["wifi_ip"], cfg["wifi_port"], cfg["last_wifi_addr"], cfg["serial"]),
+                         ("192.168.1.88", 5555, "192.168.1.88:5555", "192.168.1.88:5555"))
+        self.assertTrue(saved)
+
+    def test_tray_module_structures(self):
+        import ctypes
+        import tray as tray_mod
+        self.assertTrue(hasattr(tray_mod, "TrayIcon"))
+        if os.name == "nt":
+            self.assertGreaterEqual(ctypes.sizeof(tray_mod.NOTIFYICONDATAW), 900)
+            self.assertGreaterEqual(ctypes.sizeof(tray_mod.WNDCLASSW), 48)
 
 
 if __name__ == "__main__":

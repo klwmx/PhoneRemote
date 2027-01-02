@@ -24,6 +24,11 @@ from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 import core
 from backend import AdbBackend
 
+try:
+    import tray as tray_icon
+except Exception:  # 非 Windows 或模块缺失时托盘不可用，回退为普通关闭
+    tray_icon = None
+
 PRESETS = {
     "流畅（720p · 30fps · 2M）": (720, 30, "2M"),
     "均衡（1080p · 30fps · 4M）": (1080, 30, "4M"),
@@ -80,9 +85,13 @@ class App(tk.Tk):
         self.log_records: list[tuple[str, str]] = []
         self.log_win: tk.Toplevel | None = None
         self.log_text_widget: tk.Text | None = None
+        self._tray = None
+        self._tray_balloon_shown = False
 
         self._build_ui()
         self._refresh_tool_status()
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
+        self._init_tray()
         self._log(f"PhoneRemote {core.APP_VERSION} 已启动；核心链路 = ADB + scrcpy（免 Root、手机无需安装 App）", "OK")
         if not (self.backend.adb and self.backend.scrcpy):
             self._log("尚未找到完整工具链，可在左侧『设备与工具』点击『一键准备工具链』", "WARN")
@@ -91,6 +100,7 @@ class App(tk.Tk):
         self.after(120, self._drain_log)
         self.after(250, lambda: self.refresh_devices(initial=True))
         self.after(500, self._status_tick)
+        self.after(700, self._maybe_show_onboarding)
         self.after(3000, lambda: self.check_update(manual=False))
 
     # ------------------------------------------------------------------ 界面框架
@@ -214,6 +224,117 @@ class App(tk.Tk):
         if key in ("connect", "tools") and self.selected_serial:
             self.refresh_device_info(silent=True)
 
+    # ------------------------------------------------------------------ 托盘、关闭与引导
+    def _init_tray(self) -> None:
+        if tray_icon is None:
+            return
+        try:
+            t = tray_icon.TrayIcon(
+                tooltip="PhoneRemote · 电脑控制手机（点击打开）",
+                on_show=lambda: self._tray_dispatch(self._restore_from_tray),
+                on_exit=lambda: self._tray_dispatch(self._quit_app),
+                icon_path=sys.executable,
+            )
+            if t.start():
+                self._tray = t
+        except Exception:
+            self._tray = None
+
+    def _tray_dispatch(self, fn) -> None:
+        try:
+            self.after(0, fn)
+        except Exception:
+            pass
+
+    def _on_close_window(self) -> None:
+        if self._tray is not None and bool(self.cfg.get("minimize_to_tray", True)):
+            self.withdraw()
+            if not self._tray_balloon_shown:
+                self._tray_balloon_shown = True
+                self._tray.notify("PhoneRemote", "已最小化到系统托盘，仍在后台运行；点击托盘图标可重新打开。")
+                self._log("窗口已最小化到系统托盘（托盘右键可退出程序）", "INFO")
+            return
+        self._quit_app()
+
+    def _restore_from_tray(self) -> None:
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+
+    def _quit_app(self) -> None:
+        try:
+            if self._tray is not None:
+                self._tray.stop()
+                self._tray = None
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _maybe_show_onboarding(self) -> None:
+        if self.cfg.get("onboarding_done"):
+            return
+        has_tools = bool(self.backend.adb and self.backend.scrcpy)
+        has_history = bool(core.saved_devices(self.cfg))
+        if has_tools and has_history:
+            self.cfg["onboarding_done"] = True
+            core.save_config(self.cfg)
+            return
+        self.show_onboarding(reopen=False)
+
+    def show_onboarding(self, reopen: bool = False) -> None:
+        win = tk.Toplevel(self)
+        win.title("新手引导 · 3 步开始使用")
+        win.geometry("660x430")
+        win.transient(self)
+        wrap = ttk.Frame(win, padding=(20, 16, 20, 12))
+        wrap.pack(fill="both", expand=True)
+        ttk.Label(wrap, text="欢迎使用 PhoneRemote", font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(wrap, text="用 Windows 电脑无线控制安卓手机：免 Root，手机端无需安装 App。",
+                  foreground="#6b7280").pack(anchor="w", pady=(2, 12))
+        steps = (
+            ("第 1 步　手机准备（一次性）",
+             "打开 设置 → 关于手机 → 连续点击「版本号」7 次开启开发者选项；启用「USB 调试」，"
+             "华为 / 荣耀手机请同时开启「USB 调试（安全设置）」并重启手机。"),
+            ("第 2 步　准备工具链",
+             "进入左侧「设备与工具」页，点击「一键准备 / 更新工具链」，自动下载并校验 scrcpy 与剪贴板助手。"),
+            ("第 3 步　连接并开始控制",
+             "用 USB 线连接手机并授权后，在「连接设备」页点「USB 激活无线」，拔掉数据线即可无线投屏与键鼠操作；"
+             "开启「自动重连」守护后，手机换 IP 或重启都能自动恢复。"),
+        )
+        for title, desc in steps:
+            box = ttk.LabelFrame(wrap, text=title, padding=(10, 6))
+            box.pack(fill="x", pady=(0, 8))
+            ttk.Label(box, text=desc, wraplength=590, justify="left", foreground="#374151").pack(anchor="w")
+
+        def close():
+            if not self.cfg.get("onboarding_done"):
+                self.cfg["onboarding_done"] = True
+                core.save_config(self.cfg)
+            win.destroy()
+
+        bar = ttk.Frame(wrap)
+        bar.pack(fill="x", pady=(4, 0))
+
+        def go_tools():
+            close()
+            self.show_page("tools")
+
+        ttk.Button(bar, text="去准备工具链 →", command=go_tools).pack(side="left")
+        ttk.Label(bar, text="以后可在「设备与工具」页再次打开本引导", foreground="#9ca3af").pack(side="left", padx=(12, 0))
+        ttk.Button(bar, text="知道了", command=close).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", close)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ 各页面
     def _card(self, parent, title: str, pady=(0, 10), expand=False) -> ttk.LabelFrame:
         box = ttk.LabelFrame(parent, text=title, padding=12)
@@ -267,6 +388,25 @@ class App(tk.Tk):
         ttk.Button(r2, text="刷新信息", width=10, command=lambda: self.refresh_device_info(False)).pack(side="left", padx=(0, 6))
         ttk.Button(r2, text="截屏到电脑", width=12, command=self.screenshot).pack(side="left", padx=(0, 6))
         ttk.Button(r2, text="复制无线地址", width=12, command=self.copy_wifi_address).pack(side="left")
+
+        saved = self._card(page, "已保存设备（多设备记忆）", pady=(0, 10))
+        swrap = ttk.Frame(saved)
+        swrap.pack(fill="x")
+        scols = ("model", "addr", "active")
+        self.saved_tree = ttk.Treeview(swrap, columns=scols, show="headings", height=3)
+        for c, title, w in zip(scols, ("型号", "无线地址", "状态"), (160, 200, 90)):
+            self.saved_tree.heading(c, text=title, anchor="w")
+            self.saved_tree.column(c, width=w, anchor="w", stretch=(c == "addr"))
+        self.saved_tree.pack(side="left", fill="x", expand=True)
+        ssb = ttk.Scrollbar(swrap, orient="vertical", command=self.saved_tree.yview)
+        self.saved_tree.configure(yscrollcommand=ssb.set)
+        ssb.pack(side="right", fill="y")
+        sr = ttk.Frame(saved)
+        sr.pack(fill="x", pady=(8, 0))
+        ttk.Button(sr, text="连接选中设备", command=self.connect_saved_device).pack(side="left", padx=(0, 8))
+        ttk.Button(sr, text="删除选中", command=self.delete_saved_device).pack(side="left", padx=(0, 8))
+        ttk.Button(sr, text="刷新列表", command=self._render_saved_devices).pack(side="left")
+        ttk.Label(sr, text="成功连接过的无线设备会自动记住，可保存多台并随时切换。", foreground="#6b7280").pack(side="left", padx=(12, 0))
 
         ttk.Label(page, text="提示：开启【自动重连】守护后，手机重启只需插一下 USB 线即可自动恢复无线（也可手动点【USB 激活无线】）。",
                   foreground="#6b7280", wraplength=880).pack(anchor="w", pady=(8, 0))
@@ -449,7 +589,11 @@ class App(tk.Tk):
         self.v_auto_relaunch = tk.BooleanVar(value=bool(self.cfg.get("auto_relaunch_scrcpy", False)))
         ttk.Checkbutton(c3, text="无线恢复后自动拉起投屏控制窗口",
                         variable=self.v_auto_relaunch, command=self._sync_daemon_options).pack(anchor="w")
-        ttk.Label(c3, text="注意：手机重启后 5555 端口被系统关闭，守护无法凭空重开，需插一次 USB 点击『USB 激活无线』。"
+        self.v_tray = tk.BooleanVar(value=bool(self.cfg.get("minimize_to_tray", True)))
+        ttk.Checkbutton(c3, text="关闭主窗口时最小化到系统托盘（后台继续运行，托盘右键菜单可退出）",
+                        variable=self.v_tray, command=self._sync_daemon_options).pack(anchor="w", pady=(2, 0))
+        ttk.Label(c3, text="注意：手机重启后 5555 端口被系统关闭；插上 USB 线后守护会自动补开端口并重连（默认 5 分钟冷却防抖），"
+                          "也可手动点『USB 激活无线』。多台已保存设备中当前设备不可达时，守护会自动切换尝试其它设备。"
                           "建议在路由器为手机绑定固定 IP 并关闭该 Wi-Fi 的「随机 MAC」。",
                   foreground="#6b7280", wraplength=880).pack(anchor="w", pady=(6, 0))
 
@@ -490,14 +634,17 @@ class App(tk.Tk):
         self.progress_var = tk.StringVar(value="工具保存在程序目录内，不影响系统环境")
         ttk.Label(rp, textvariable=self.progress_var, foreground="#6b7280").pack(side="left")
 
-        c3 = self._card(page, "诊断与目录", pady=(0, 0))
+        c3 = self._card(page, "诊断、配置与目录", pady=(0, 0))
         for label, cmd in (
             ("运行环境自检", self.run_diagnostics),
             ("导出诊断报告", self.export_diagnostics),
             ("查看运行日志", self.open_log_window),
             ("打开程序目录", lambda: self._open_dir(core.APP_DIR)),
+            ("导出配置", self.export_config_ui),
+            ("导入配置", self.import_config_ui),
+            ("新手引导", lambda: self.show_onboarding(reopen=True)),
         ):
-            ttk.Button(c3, text=label, command=cmd).pack(side="left", padx=(0, 8), ipadx=4, ipady=2)
+            ttk.Button(c3, text=label, command=cmd).pack(side="left", padx=(0, 8), ipadx=3, ipady=2)
 
     # ------------------------------------------------------------------ 弹窗与日志窗口
     def _show_text_dialog(self, title: str, content: str, mono: bool = False) -> None:
@@ -764,13 +911,15 @@ class App(tk.Tk):
 
     def _sync_daemon_options(self) -> None:
         self.cfg["auto_relaunch_scrcpy"] = bool(self.v_auto_relaunch.get())
+        self.cfg["minimize_to_tray"] = bool(self.v_tray.get())
         try:
             self.cfg["watchdog_interval"] = max(5, int(self.watchdog_interval.get()))
         except Exception:
             self.cfg["watchdog_interval"] = 10
         core.save_config(self.cfg)
         self._log(f"重连参数已更新：间隔 {self.cfg['watchdog_interval']} 秒，"
-                  f"自动拉起投屏={'开' if self.cfg['auto_relaunch_scrcpy'] else '关'}")
+                  f"自动拉起投屏={'开' if self.cfg['auto_relaunch_scrcpy'] else '关'}，"
+                  f"关闭主窗口最小化到托盘={'开' if self.cfg['minimize_to_tray'] else '关'}")
 
     def _toggle_autostart(self) -> None:
         want = bool(self.v_autostart.get())
@@ -851,6 +1000,7 @@ class App(tk.Tk):
         else:
             self.status_var.set("状态：未检测到设备（可插 USB，或在『自动重连』开启后台守护等待无线）")
             self.current_var.set("尚未连接手机")
+        self._render_saved_devices()
 
     def _on_select_device(self, _event=None) -> None:
         sel = self.tree.selection()
@@ -860,6 +1010,8 @@ class App(tk.Tk):
         if item:
             self.selected_serial = item[0]
             self.cfg["serial"] = self.selected_serial
+            if ":" in self.selected_serial:
+                core.remember_device(self.cfg, self.selected_serial, model=str(item[1] or ""))
             core.save_config(self.cfg)
             link = str(item[3]) if len(item) > 3 else ""
             self.current_var.set(f"{item[1] or 'Android 设备'} · {item[0]}（{item[2]} / {link}）")
@@ -908,6 +1060,7 @@ class App(tk.Tk):
                 self.selected_serial = wifi[0]["serial"]
                 self.cfg["last_wifi_addr"] = wifi[0]["serial"]
                 self.cfg["serial"] = wifi[0]["serial"]
+                core.remember_device(self.cfg, wifi[0]["serial"], model=wifi[0].get("model", ""))
                 core.save_config(self.cfg)
                 self.backend.log(f"已复用无线设备：{wifi[0]['serial']}", "OK")
                 return True, "已复用无线连接"
@@ -919,6 +1072,7 @@ class App(tk.Tk):
                 if self.backend._connect_ok(out):
                     self.selected_serial = addr
                     self.cfg["serial"] = addr
+                    core.remember_device(self.cfg, addr)
                     core.save_config(self.cfg)
                     self.backend.log(f"已通过记忆地址连接：{addr}", "OK")
                     return True, f"已连接 {addr}"
@@ -1008,6 +1162,7 @@ class App(tk.Tk):
                 if ok:
                     self.cfg.update({"wifi_ip": ip, "wifi_port": int(port), "last_wifi_addr": addr, "serial": addr})
                     self.selected_serial = addr
+                    core.remember_device(self.cfg, addr)
                     core.save_config(self.cfg)
                     self.backend.log(f"已连接：{addr}", "OK")
                 else:
@@ -1066,9 +1221,11 @@ class App(tk.Tk):
     def _forget_wifi(self) -> None:
         self.cfg["last_wifi_addr"] = ""
         self.cfg["wifi_ip"] = ""
+        self.cfg["saved_devices"] = []
         core.save_config(self.cfg)
         self.overview_vars["记忆无线地址"].set("未保存")
-        self._log("已清除记忆的无线地址")
+        self._render_saved_devices()
+        self._log("已清除记忆的无线地址与已保存设备列表")
 
     def copy_wifi_address(self) -> None:
         addr = ""
@@ -1522,6 +1679,131 @@ class App(tk.Tk):
             self.progress["value"] = 100
         self._log(msg, "OK" if ok else "ERROR")
 
+    # ------------------------------------------------------------------ 配置导出 / 导入
+    def export_config_ui(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self, title="导出配置", defaultextension=".json", initialfile="PhoneRemote-config.json",
+            filetypes=[("JSON 配置", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            core.export_config(self.cfg, path)
+            self._log(f"配置已导出：{path}", "OK")
+            self.status_var.set(f"已导出配置：{path}")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e), parent=self)
+
+    def import_config_ui(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self, title="导入配置",
+            filetypes=[("JSON 配置", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            new_cfg = core.import_config(path)
+        except Exception as e:
+            messagebox.showerror("导入失败", f"配置文件无效：{e}", parent=self)
+            return
+        self._apply_imported_config(new_cfg)
+        self._log(f"已导入配置：{path}", "OK")
+        messagebox.showinfo(
+            "导入成功",
+            "配置已应用并保存。\n"
+            "· 画面/重连等选项已同步到界面；\n"
+            "· 后台守护开关以实际运行状态为准，可在「自动重连」页手动切换；\n"
+            "· 后台守护进程会在下一轮读取到新的间隔等参数。",
+            parent=self,
+        )
+
+    def _apply_imported_config(self, new_cfg: dict) -> None:
+        self.cfg = new_cfg
+        self.backend.cfg = new_cfg
+        core.save_config(new_cfg)
+        self.selected_serial = str(new_cfg.get("serial") or self.selected_serial)
+        self.v_no_audio.set(bool(new_cfg.get("no_audio", True)))
+        self.v_screen_off.set(bool(new_cfg.get("turn_screen_off", False)))
+        self.v_touches.set(bool(new_cfg.get("show_touches", True)))
+        self.v_record.set(bool(new_cfg.get("record_on_start", False)))
+        self.codec.set(str(new_cfg.get("video_codec", "auto")))
+        cur_tuple = (new_cfg.get("max_size", 1080), new_cfg.get("max_fps", 30),
+                     str(new_cfg.get("video_bit_rate", "4M")))
+        cur_preset = "自定义"
+        for name, val in PRESETS.items():
+            if val == cur_tuple:
+                cur_preset = name
+                break
+        self.preset.set(cur_preset)
+        self.v_auto_relaunch.set(bool(new_cfg.get("auto_relaunch_scrcpy", False)))
+        iv = str(new_cfg.get("watchdog_interval", 10))
+        self.watchdog_interval.set(iv if iv in ("10", "15", "30", "60") else "10")
+        self.v_tray.set(bool(new_cfg.get("minimize_to_tray", True)))
+        self.remote_path_var.set(str(new_cfg.get("remote_path") or "/sdcard/Download/"))
+        self.overview_vars["记忆无线地址"].set(self._remembered_text())
+        self._render_saved_devices()
+
+    # ------------------------------------------------------------------ 多设备记忆
+    def _render_saved_devices(self) -> None:
+        try:
+            items = core.saved_devices(self.cfg)
+            active = str(self.cfg.get("last_wifi_addr") or "").strip()
+            for iid in list(self.saved_tree.get_children()):
+                self.saved_tree.delete(iid)
+            for it in items:
+                self.saved_tree.insert(
+                    "", "end", iid=it["addr"],
+                    values=(it.get("model") or "未知型号", it["addr"],
+                            "当前" if it["addr"] == active else ""))
+        except Exception:
+            pass
+
+    def connect_saved_device(self) -> None:
+        sel = self.saved_tree.selection()
+        if not sel:
+            messagebox.showinfo("请选择设备", "请先在列表中选中一台已保存设备。", parent=self)
+            return
+        addr = sel[0]
+        self.status_var.set(f"状态：正在连接已保存设备 {addr}…")
+
+        def work():
+            _, out, err = self.backend.run(["connect", addr], timeout=15, quiet=True)
+            ok = self.backend._connect_ok(out)
+            if ok:
+                core.set_active_addr(self.cfg, addr)
+                core.remember_device(self.cfg, addr)
+                core.save_config(self.cfg)
+                self.selected_serial = addr
+                self.backend.log(f"已连接到已保存设备：{addr}", "OK")
+            else:
+                self.backend.log(f"连接已保存设备失败：{addr}：{(out or err)[:200]}", "ERROR")
+            return ok
+
+        def done(ok):
+            self.status_var.set(f"状态：已连接 {addr}" if ok else f"状态：连接 {addr} 失败")
+            if not ok:
+                messagebox.showwarning("连接失败", f"无法连接 {addr}。\n请确认该设备在线且与电脑处于同一局域网。", parent=self)
+
+        self._run_async(work, done)
+
+    def delete_saved_device(self) -> None:
+        sel = self.saved_tree.selection()
+        if not sel:
+            messagebox.showinfo("请选择设备", "请先在列表中选中要删除的已保存设备。", parent=self)
+            return
+        addr = sel[0]
+        if not messagebox.askyesno("删除已保存设备", f"从已保存列表中删除 {addr}？\n不会影响当前连接。", parent=self):
+            return
+        core.forget_device(self.cfg, addr)
+        if addr == str(self.cfg.get("last_wifi_addr") or ""):
+            self.cfg["last_wifi_addr"] = ""
+            self.cfg["wifi_ip"] = ""
+            self.cfg["serial"] = ""
+        core.save_config(self.cfg)
+        self.backend.log(f"已删除已保存设备：{addr}", "INFO")
+        self._render_saved_devices()
+        self.overview_vars["记忆无线地址"].set(self._remembered_text())
+
     # ------------------------------------------------------------------ 基础工具方法
     def _open_local(self, path: str) -> None:
         try:
@@ -1537,7 +1819,7 @@ class App(tk.Tk):
             self._log(f"无法打开目录 {path}: {e}", "WARN")
 
 
-DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.0 · 通用 Android）
+DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.4 · 通用 Android）
 
 一、界面结构
 左侧为 6 个功能页 +「使用说明」「运行日志」；顶部右侧显示当前设备连接状态，底部状态栏显示当前操作进度。
@@ -1572,7 +1854,9 @@ DOC_TEXT = """PhoneRemote 使用说明与功能边界（v2.1.0 · 通用 Android
 - 一个开关控制「断线自动重连」，由独立后台守护执行：关闭主界面后依然有效。
 - 智能换 IP 处理：先尝试记忆地址；若失败且手机插着 USB，会自动读取手机当前 WLAN IP 连接并回写新地址。
 - 可勾选「登录 Windows 时自动启动后台守护」（写入启动文件夹，可随时取消）以及「无线恢复后自动拉起投屏窗口」。
-- 边界：手机重启后 5555 端口被系统关闭，守护无法重开，需插一次 USB 点「USB 激活无线」。
+- 边界：手机重启后 5555 端口被系统关闭；插上 USB 线后守护会自动补开端口并重连（默认 5 分钟冷却防抖），也可手动点「USB 激活无线」。
+- 多设备记忆：连接成功过的无线设备会自动保存；在「连接设备」页的「已保存设备」列表可随时切换或删除，当前设备不可达时守护会自动尝试其它已保存设备。
+- 托盘与配置：关闭主窗口默认最小化到系统托盘（托盘右键菜单可退出，可在「自动重连」页关闭该行为）；「设备与工具」页支持导出 / 导入 config.json，并可在那里再次打开「新手引导」。
 
 五、常用快捷键（投屏控制窗口内）
 右键 = 返回    中键 = 主页    滚轮 = 滑动

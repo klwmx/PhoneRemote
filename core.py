@@ -30,7 +30,7 @@ import zipfile
 from datetime import datetime
 
 APP_NAME = "PhoneRemote"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
 PROJECT_REPO = "klwmx/PhoneRemote"  # 用于在线检查更新（fork 后可改为自己的仓库）
 
 if getattr(sys, "frozen", False):
@@ -94,6 +94,11 @@ DEFAULT_CONFIG = {
     "watchdog_interval": 10,        # 秒，最小 5
     "auto_tcpip_cooldown": 300,    # 无线断开后经 USB 自动开启 5555 的冷却秒数（防频繁重启 adbd）
     "auto_relaunch_scrcpy": False,
+    # 多设备记忆：[{"addr": "192.168.1.50:5555", "model": "BON_AL00", "serial": "..."}]
+    "saved_devices": [],
+    # 界面体验
+    "minimize_to_tray": True,       # 关闭主窗口时最小化到系统托盘
+    "onboarding_done": False,       # 是否已看过首次运行引导
     # 文件
     "push_target": "/sdcard/Download/",
     "remote_path": "/sdcard/Download/",
@@ -167,6 +172,122 @@ def ensure_log_dirs() -> None:
             os.makedirs(d, exist_ok=True)
         except Exception:
             pass
+
+
+LOG_MAX_BYTES = 2 * 1024 * 1024  # 单个日志文件超过 2MB 时滚动，保留 .1 / .2 两份历史
+
+
+def append_log_line(path: str, line: str, max_bytes: int = LOG_MAX_BYTES, backups: int = 2) -> None:
+    """追加一行日志到文件；超过 max_bytes 时轮转为 .1/.2 备份，避免日志无限增长。"""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
+                for i in range(backups, 1, -1):
+                    src = f"{path}.{i - 1}"
+                    dst = f"{path}.{i}"
+                    if os.path.isfile(src):
+                        if os.path.isfile(dst):
+                            os.remove(dst)
+                        os.replace(src, dst)
+                b1 = f"{path}.1"
+                if os.path.isfile(b1):
+                    os.remove(b1)
+                os.replace(path, b1)
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line.rstrip("\n") + "\n")
+    except Exception:
+        pass
+
+
+def export_config(cfg: dict, path: str) -> None:
+    """导出配置到 JSON 文件（去掉以下划线开头的内部运行状态字段）。"""
+    data = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def import_config(path: str) -> dict:
+    """读取配置 JSON 并与默认配置合并；格式非法时抛出 ValueError。"""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件内容不是 JSON 对象")
+    merged = dict(DEFAULT_CONFIG)
+    merged.update({k: v for k, v in data.items() if isinstance(k, str) and not k.startswith("_")})
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# 多设备记忆（saved_devices）
+# ---------------------------------------------------------------------------
+def parse_addr(addr: str) -> tuple[str, int]:
+    """把 'IP:端口' 解析为 (IP, 端口)，端口非法或缺省时回退 5555。"""
+    addr = str(addr or "").strip()
+    if ":" in addr:
+        host, _, p = addr.rpartition(":")
+        if host and str(p).isdigit():
+            return host, int(p)
+    return addr, 5555
+
+
+def set_active_addr(cfg: dict, addr: str) -> None:
+    """把某个无线地址设为当前活动设备（同步 serial / wifi_ip / last_wifi_addr）。"""
+    addr = str(addr or "").strip()
+    host, port = parse_addr(addr)
+    cfg["wifi_ip"] = host
+    cfg["wifi_port"] = port
+    cfg["last_wifi_addr"] = addr
+    cfg["serial"] = addr
+
+
+def saved_devices(cfg: dict) -> list[dict]:
+    """返回规范化后的已保存设备列表；旧配置没有该字段时把当前记忆地址视为一台设备。"""
+    raw = cfg.get("saved_devices")
+    out: list[dict] = []
+    if isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, dict):
+                addr = str(it.get("addr") or "").strip()
+                if addr:
+                    out.append({"addr": addr,
+                                "model": str(it.get("model") or "").strip(),
+                                "serial": str(it.get("serial") or "").strip()})
+    if not out:
+        addr = str(cfg.get("last_wifi_addr") or "").strip()
+        if not addr and cfg.get("wifi_ip"):
+            addr = f"{cfg['wifi_ip']}:{cfg.get('wifi_port', 5555)}"
+        if addr:
+            out.append({"addr": addr, "model": "", "serial": ""})
+    return out
+
+
+def remember_device(cfg: dict, addr: str, model: str = "", serial: str = "") -> list[dict]:
+    """新增或更新一台已保存设备（按 addr 去重）并写回 cfg["saved_devices"]。"""
+    addr = str(addr or "").strip()
+    items = saved_devices(cfg)
+    if addr:
+        found = next((it for it in items if it["addr"] == addr), None)
+        if found:
+            if model:
+                found["model"] = str(model).strip()
+            if serial:
+                found["serial"] = str(serial).strip()
+        else:
+            items.append({"addr": addr, "model": str(model or "").strip(),
+                          "serial": str(serial or "").strip()})
+    cfg["saved_devices"] = items
+    return items
+
+
+def forget_device(cfg: dict, addr: str) -> list[dict]:
+    """从已保存设备列表中删除指定地址并写回 cfg["saved_devices"]。"""
+    addr = str(addr or "").strip()
+    items = [it for it in saved_devices(cfg) if it["addr"] != addr]
+    cfg["saved_devices"] = items
+    return items
 
 
 # ---------------------------------------------------------------------------
