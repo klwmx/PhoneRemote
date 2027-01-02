@@ -903,5 +903,121 @@ class SmoothStreamingTests(unittest.TestCase):
         self.assertIn("--video-codec=h265", args)
 
 
+class NetProtocolTests(unittest.TestCase):
+    """RTT 测量、网卡省电解析与 tar 批量打包的离线验证。"""
+
+    def test_parse_ping_output(self):
+        # 中文 Windows 输出（注意"平均 = 4ms"中带空格）
+        self.assertEqual(core.parse_ping_output(
+            "最短 = 3ms，最长 = 5ms，平均 = 4ms"), 4.0)
+        # 英文输出
+        self.assertEqual(core.parse_ping_output(
+            "Minimum = 2ms, Maximum = 9ms, Average = 6ms"), 6.0)
+        self.assertEqual(core.parse_ping_output("Reply: time=13ms TTL=54"), 13.0)
+        self.assertIsNone(core.parse_ping_output("Request timed out."))
+        self.assertIsNone(core.parse_ping_output(""))
+
+    def test_parse_power_mgmt_json(self):
+        # JSON 数组样例
+        arr = json.dumps([
+            {"Name": "Wi-Fi", "AllowComputerToTurnOffDevice": True},
+            {"Name": "WLAN", "AllowComputerToTurnOffDevice": False},
+        ])
+        self.assertEqual(bk.parse_power_mgmt_json(arr),
+                         [("Wi-Fi", True), ("WLAN", False)])
+        # PowerShell 单对象时不是数组
+        single = json.dumps({"Name": "WLAN", "AllowComputerToTurnOffDevice": False})
+        self.assertEqual(bk.parse_power_mgmt_json(single), [("WLAN", False)])
+        # true/false 混合大小写字符串
+        mixed = json.dumps({"Name": "Wi-Fi", "AllowComputerToTurnOffDevice": "True"})
+        self.assertEqual(bk.parse_power_mgmt_json(mixed), [("Wi-Fi", True)])
+        # 非法输入返回空列表
+        self.assertEqual(bk.parse_power_mgmt_json("garbage"), [])
+        self.assertEqual(bk.parse_power_mgmt_json(""), [])
+        self.assertEqual(bk.parse_power_mgmt_json("null"), [])
+
+    def test_build_tar_roundtrip(self):
+        import tarfile
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for name, content in (("a.txt", "hello"), ("b 数据.bin", "world 中文")):
+                p = os.path.join(tmp, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(content)
+                files.append(p)
+            tar_path = bk._build_tar(files)
+            try:
+                with tarfile.open(tar_path) as tf:
+                    extracted = {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
+            finally:
+                os.remove(tar_path)
+            self.assertIn("a.txt", extracted)
+            self.assertIn("b 数据.bin", extracted)
+            self.assertEqual(extracted["a.txt"].decode("utf-8"), "hello")
+            self.assertEqual(extracted["b 数据.bin"].decode("utf-8"), "world 中文")
+
+    def test_push_paths_tar_batch(self):
+        import tempfile
+        b = StubBackend(cfg_set())
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name in ("x.txt", "y.txt"):
+                p = os.path.join(tmp, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(name)
+                paths.append(p)
+            tar_calls = []
+            b._exec_tar_push = lambda serial, tar_path, remote_dir: (
+                tar_calls.append((serial, remote_dir)) or (True, ""))
+            ok = b.push_paths("SERIAL", paths, "/sdcard/Download/")
+            b.close()
+        self.assertTrue(ok)
+        self.assertEqual(tar_calls, [("SERIAL", "/sdcard/Download/")])
+        self.assertEqual([c for c in b.calls if "push" in c], [])  # 不应回退逐文件
+
+    def test_push_paths_fallback_on_tar_failure(self):
+        import tempfile
+        b = StubBackend(cfg_set())
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name in ("x.txt", "y.txt"):
+                p = os.path.join(tmp, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(name)
+                paths.append(p)
+            b._exec_tar_push = lambda serial, tar_path, remote_dir: (False, "tar: not found")
+            ok = b.push_paths("SERIAL", paths, "/sdcard/Download/")
+            b.close()
+        self.assertTrue(ok)
+        push_calls = [c for c in b.calls if "push" in c]
+        self.assertEqual(len(push_calls), 2)  # 失败回退为逐文件推送
+
+    def test_hotspot_connect_via_gateway(self):
+        cfg = cfg_set(wifi_port=5555)
+        out_devices = "List of devices attached\nUSBSER\tdevice product:x model:y\n"
+        b = StubBackend(cfg, [
+            (lambda a: "devices" in a, out_devices),
+            (lambda a: "wlan0" in a, (0, "    inet 192.168.43.5/24 brd 192.168.43.255 scope global wlan0", "")),
+            (lambda a: "connect" in a and "192.168.43.5" in a[1], (0, "cannot connect to 192.168.43.5:5555", "")),
+            (lambda a: "connect" in a, (0, "connected to 192.168.43.1:5555", "")),
+        ])
+        with mock.patch.object(core, "save_config"):
+            ok, msg = b.hotspot_connect("USBSER")
+        b.close()
+        self.assertTrue(ok)
+        self.assertIn("192.168.43.1:5555", msg)
+        self.assertEqual(cfg["last_wifi_addr"], "192.168.43.1:5555")
+
+    def test_hotspot_connect_failure_message(self):
+        b = StubBackend(cfg_set(), [
+            (lambda a: "connect" in a, (0, "cannot connect to 192.168.43.1:5555: Connection refused", "")),
+        ])
+        ok, msg = b.hotspot_connect("")
+        b.close()
+        self.assertFalse(ok)
+        self.assertIn("失败", msg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

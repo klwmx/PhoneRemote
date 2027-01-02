@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import posixpath
 import queue
 import re
 import sys
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -26,6 +30,54 @@ def _timestamped_path(folder: str, prefix: str, ext: str) -> str:
         path = os.path.join(folder, f"{stem}_{n}{ext}")
         n += 1
     return path
+
+
+def _build_tar(local_paths: list[str]) -> str:
+    """把多个本地文件/目录打包为未压缩 tar（存储不压缩），返回临时 tar 文件路径。
+
+    供 adb exec-in 单流写入设备使用：一次连接代替多次 push，多小文件时明显更快。
+    """
+    fd, tar_path = tempfile.mkstemp(suffix=".tar", prefix="phoneremote_")
+    os.close(fd)
+    with tarfile.open(tar_path, "w") as tf:  # "w" 即未压缩 tar
+        for src in local_paths:
+            tf.add(src, arcname=os.path.basename(src.rstrip("\\/")))
+    return tar_path
+
+
+def parse_power_mgmt_json(text: str) -> list[tuple[str, bool]]:
+    """解析 Get-NetAdapterPowerManagement 的 JSON 输出为 [(网卡名, 是否允许关闭省电), ...]。
+
+    注意 PowerShell 的 ConvertTo-Json 在单个对象时不返回数组，需先归一化为列表。
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    rows: list[tuple[str, bool]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name, allow = "", False
+        for k, v in item.items():
+            key = str(k).lower()
+            if key == "name":
+                name = str(v)
+            elif key == "allowcomputertoturnoffdevice":
+                allow = v is True or str(v).strip().lower() in ("true", "1")
+        rows.append((name, allow))
+    return rows
+
+
+# 常见 Android 热点网关地址（电脑接入手机热点后的默认网关）
+HOTSPOT_GATEWAYS = ("192.168.43.1",)
 
 
 def codec_error_text(err: str) -> bool:
@@ -201,6 +253,38 @@ class AdbBackend:
         else:
             self.log(f"无线连接失败：{out or err}", "ERROR")
         return ok, ip
+
+    def hotspot_connect(self, usb_serial: str = "") -> tuple[bool, str]:
+        """热点直连辅助：优先经 USB 设备读取手机 IP 后 adb connect，否则尝试常见热点网关。
+
+        适用于电脑接入手机热点、但尚未保存无线地址的场景，返回 (是否成功, 供 GUI 展示的信息)。
+        """
+        port = core.safe_int(self.cfg.get("wifi_port"), 5555, 1)
+        candidates: list[str] = []
+        if usb_serial and self.is_online(usb_serial):
+            ip = self.get_phone_ip(usb_serial)
+            if ip:
+                candidates.append(f"{ip}:{port}")
+            else:
+                self.log("已连接 USB 设备但未能读取 WLAN IP，转而尝试常见热点网关", "WARN")
+        elif usb_serial:
+            self.log("传入的 USB 设备不在线，尝试常见热点网关", "WARN")
+        candidates += [f"{gw}:{port}" for gw in HOTSPOT_GATEWAYS]
+
+        for addr in candidates:
+            rc, out, err = self.run(["connect", addr], timeout=20)
+            if self._connect_ok(out):
+                core.set_active_addr(self.cfg, addr)
+                core.remember_device(self.cfg, addr)
+                core.save_config(self.cfg)
+                msg = f"热点直连成功：{addr}，现在可以投屏控制"
+                self.log(msg, "OK")
+                return True, msg
+            self.log(f"connect {addr} 失败：{(out or err)[:200]}", "WARN")
+        msg = ("热点直连失败：请确认手机已开启热点且电脑已接入，"
+               "并在手机上允许无线 adb 调试（5555 端口）")
+        self.log(msg, "ERROR")
+        return False, msg
 
     def pair_wireless(self, host: str, pair_port: str, code: str, connect_port: str) -> bool:
         rc, out, err = self.run(["pair", f"{host}:{pair_port}", code], timeout=30)
@@ -383,10 +467,49 @@ class AdbBackend:
                  "OK" if ok else "ERROR")
         return ok
 
+    def _exec_tar_push(self, serial: str, tar_path: str, remote_dir: str) -> tuple[bool, str]:
+        """把本地 tar 文件经 adb exec-in 单流写入设备并在远端解包，返回 (是否成功, 错误信息)。"""
+        cmd = [self.adb, "-s", serial, "exec-in", f"tar -x -C {self.shell_quote(remote_dir)}"]
+        try:
+            with open(tar_path, "rb") as fin:
+                p = subprocess.Popen(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                out, err = p.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            return False, "timeout"
+        except Exception as e:
+            return False, str(e)
+        ok = p.returncode == 0
+        return ok, (err or b"").decode("utf-8", errors="replace")[:300]
+
     def push_paths(self, serial: str, local_paths: list[str], remote_dir: str) -> bool:
         remote_dir = remote_dir.strip() or "/sdcard/Download/"
         if not remote_dir.endswith("/"):
             remote_dir += "/"
+        # 多文件时优先走 tar 流批量（单次连接代替逐文件 push），失败回退逐文件推送
+        existing = [p for p in local_paths if os.path.exists(p)]
+        if len(local_paths) >= 2 and len(existing) == len(local_paths) and self.ensure_adb():
+            tar_path = ""
+            try:
+                tar_path = _build_tar(existing)
+                self.log(f"已按 tar 流批量推送 {len(existing)} 个文件（单流传输）")
+                ok, err = self._exec_tar_push(serial, tar_path, remote_dir)
+                if ok:
+                    self.log(f"批量推送完成：{len(existing)} 个文件 → {remote_dir}", "OK")
+                    return True
+                self.log(f"tar 流批量推送失败：{err}，回退逐文件推送", "WARN")
+            except Exception as e:
+                self.log(f"tar 打包/推送异常，回退逐文件推送：{e}", "WARN")
+            finally:
+                if tar_path:
+                    try:
+                        os.remove(tar_path)
+                    except Exception:
+                        pass
         ok_all = True
         for src in local_paths:
             name = os.path.basename(src.rstrip("\\/"))
@@ -548,6 +671,13 @@ class AdbBackend:
         except Exception:
             add("INFO", "未能检测电脑网络类型")
 
+        # 无线网卡省电检测（允许 Windows 关闭网卡可能造成投屏偶发卡顿）
+        try:
+            level, text = self.wifi_power_mgmt_info()
+            add(level, text)
+        except Exception:
+            add("INFO", "未能检测无线网卡省电设置")
+
         if serial:
             dev = next((d for d in self.list_devices() if d["serial"] == serial), None)
             if dev and dev["state"] == "device":
@@ -565,6 +695,46 @@ class AdbBackend:
         else:
             add("WARN", "当前未选择在线设备，跳过设备侧检测")
         return out
+
+    # ---------- 无线网卡省电 ----------
+    def wifi_power_mgmt_info(self) -> tuple[str, str]:
+        """检测无线网卡是否允许 Windows 关闭以省电（可能造成无线投屏偶发卡顿）。
+
+        返回 (级别, 供 GUI 展示的信息)，级别为 WARN / OK / INFO 之一。
+        """
+        cmd = ["powershell", "-NoProfile", "-Command",
+               "Get-NetAdapter -Name WLAN,Wi-Fi -ErrorAction SilentlyContinue | "
+               "Get-NetAdapterPowerManagement | "
+               "Select-Object Name,AllowComputerToTurnOffDevice | ConvertTo-Json -Compress"]
+        rows: list[tuple[str, bool]] = []
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=10, creationflags=core.NO_WINDOW)
+            rows = parse_power_mgmt_json(p.stdout or "")
+        except Exception:
+            rows = []
+        if not rows:
+            return ("INFO", "未能检测无线网卡省电设置")
+        bad = [(n, a) for n, a in rows if a]
+        if bad:
+            names = "、".join(n for n, _ in bad)
+            return ("WARN", f"无线网卡「{names}」仍允许 Windows 关闭以省电，"
+                            f"可能造成偶发卡顿，可点『优化网卡省电设置』")
+        return ("OK", "无线网卡省电关闭设置正常")
+
+    def disable_wifi_power_save_elevated(self) -> None:
+        """以管理员权限关闭无线网卡省电（触发 UAC 提权），成功与否取决于用户确认。"""
+        args = ("-NoProfile -Command \"Get-NetAdapter -Name WLAN,Wi-Fi "
+                "-ErrorAction SilentlyContinue | Set-NetAdapterPowerManagement "
+                "-AllowComputerToTurnOffDevice $false\"")
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", args, None, 1)
+            if rc and rc > 32:
+                self.log("已请求管理员权限优化网卡省电设置，请在 UAC 弹窗中确认", "OK")
+            else:
+                self.log(f"用户拒绝了 UAC 提权（ShellExecute 返回 {rc}），未修改网卡省电设置", "WARN")
+        except Exception as e:
+            self.log(f"用户拒绝 UAC 或提权失败：{e}", "WARN")
 
     QUICK_ACTIONS = {
         "back": (["shell", "input", "keyevent", "4"], "返回"),

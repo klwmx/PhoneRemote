@@ -35,6 +35,9 @@ PRESETS = {
     "高清（1920p · 60fps · 8M）": (1920, 60, "8M"),
 }
 
+# 自动流畅模式（自适应码率）的档位阶梯：网络差逐档降、恢复逐档升；自定义码率不在此列则完全不动作
+ABR_LADDER = ["8M", "6M", "4M", "3M", "2M"]
+
 NAV_ITEMS = [
     ("connect", "连接设备", "无线优先，USB 兜底；首次只需一次 USB 授权"),
     ("control", "投屏控制", "实时画面、键鼠触控与手机快捷按键"),
@@ -92,6 +95,14 @@ class App(tk.Tk):
         self.log_text_widget: tk.Text | None = None
         self._tray = None
         self._tray_balloon_shown = False
+        # 自动流畅模式（自适应码率）运行状态：仅在轮询线程写入，重启投屏互斥由 _abr_busy 保证
+        self._abr_rtt_hist: list[float] = []   # 最近 3 次无线 RTT 样本（毫秒）
+        self._abr_slow_streak = 0              # 连续「均值 > 60ms」计数
+        self._abr_fast_streak = 0              # 连续「均值 < 25ms」计数
+        self._abr_ceiling = ""                 # 降档前的档位，升档不允许超过它（新会话重置为空）
+        self._abr_last_restart = 0.0           # 上次因自适应码率重启投屏的时间（monotonic）
+        self._abr_busy = False                 # 正在重启投屏（防止重复触发）
+        self._ctrl_read_only = False           # 当前投屏会话是否只读（自动重启时保持原模式）
 
         self._build_ui()
         self._refresh_tool_status()
@@ -385,6 +396,7 @@ class App(tk.Tk):
         r.pack(fill="x", pady=(10, 4))
         ttk.Button(r, text="自动连接（推荐）", command=self.auto_connect).pack(side="left", padx=(0, 8), ipadx=8, ipady=2)
         ttk.Button(r, text="USB 激活无线", command=self.enable_wireless_simple).pack(side="left", padx=(0, 8), ipadx=6, ipady=2)
+        ttk.Button(r, text="连接手机热点", command=self.hotspot_connect_ui).pack(side="left", padx=(0, 8), ipadx=4, ipady=2)
         ttk.Button(r, text="手动 IP / 配对…", command=self.open_manual_dialog).pack(side="left", padx=(0, 8), ipadx=4, ipady=2)
         ttk.Button(r, text="刷新", width=8, command=self.refresh_devices).pack(side="right")
         ttk.Label(card, text="首次使用请先在手机上开启「USB 调试」并允许本电脑调试；若需键鼠操控还要开启「USB 调试（安全设置）」并重启。",
@@ -450,6 +462,7 @@ class App(tk.Tk):
         self.v_screen_off = tk.BooleanVar(value=bool(self.cfg.get("turn_screen_off", False)))
         self.v_touches = tk.BooleanVar(value=bool(self.cfg.get("show_touches", True)))
         self.v_record = tk.BooleanVar(value=bool(self.cfg.get("record_on_start", False)))
+        self.v_adaptive = tk.BooleanVar(value=bool(self.cfg.get("adaptive_bitrate", True)))
 
         g = ttk.Frame(card)
         g.pack(fill="x")
@@ -478,6 +491,7 @@ class App(tk.Tk):
             (self.v_screen_off, "投屏时关闭手机屏幕"),
             (self.v_touches, "显示触摸点"),
             (self.v_record, "同时录制 MP4"),
+            (self.v_adaptive, "自动流畅模式（网络差时自动降码率）"),
         )):
             cb = ttk.Checkbutton(checks, text=text, variable=var, command=self._sync_options)
             cb.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 32), pady=2)
@@ -658,6 +672,7 @@ class App(tk.Tk):
         c3 = self._card(page, "诊断、配置与目录", pady=(0, 0))
         for label, cmd in (
             ("运行环境自检", self.run_diagnostics),
+            ("优化网卡省电设置", self.optimize_wifi_power_save),
             ("导出诊断报告", self.export_diagnostics),
             ("查看运行日志", self.open_log_window),
             ("打开程序目录", lambda: self._open_dir(core.APP_DIR)),
@@ -907,6 +922,11 @@ class App(tk.Tk):
             except Exception as e:
                 self.backend.log(f"轮询设备状态失败: {e}", "WARN")
                 devs = None
+            # 借用同一轮询线程做自适应码率检测（周期与设备轮询一致，约 7.5 秒）
+            try:
+                self._abr_check()
+            except Exception as e:
+                self.backend.log(f"自动流畅模式检测异常: {e}", "WARN")
             self.ui_q.put(lambda: self._on_polled_devices(devs))
 
         threading.Thread(target=work, daemon=True).start()
@@ -935,6 +955,7 @@ class App(tk.Tk):
             "turn_screen_off": bool(self.v_screen_off.get()),
             "show_touches": bool(self.v_touches.get()),
             "record_on_start": bool(self.v_record.get()),
+            "adaptive_bitrate": bool(self.v_adaptive.get()),
             "video_codec": self.codec.get(),
         })
         self._save_config()
@@ -1190,6 +1211,24 @@ class App(tk.Tk):
 
         self._run_async(work, done)
 
+    def hotspot_connect_ui(self) -> None:
+        # 连接手机热点：优先携带当前 USB 序列号，便于后端定位手机（也可不插线直接尝试）
+        dev = next((d for d in self.devices if not d["wifi"] and d["state"] == "device"), None)
+        serial = dev["serial"] if dev else ""
+
+        def work():
+            return self.backend.hotspot_connect(serial)
+
+        def done(res):
+            ok, msg = res if isinstance(res, tuple) else (False, str(res))
+            self._log(f"连接手机热点：{msg}", "OK" if ok else "WARN")
+            self.status_var.set("状态：" + msg)
+            if ok:
+                # 与「USB 激活无线」成功后一致：刷新记忆地址显示（设备列表由 _async_done 统一刷新）
+                self.overview_vars["记忆无线地址"].set(self._remembered_text())
+
+        self._run_async(work, done)
+
     def open_manual_dialog(self) -> None:
         win = tk.Toplevel(self)
         win.title("手动 IP 连接 / 无线调试配对")
@@ -1302,6 +1341,8 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ 投屏与快捷按键
     def start_control(self, read_only: bool) -> None:
         self._sync_options(log_change=False)
+        self._ctrl_read_only = bool(read_only)  # 记住只读标记，自适应码率重启投屏时保持原模式
+        self._abr_reset_session()               # 新投屏会话重置自适应码率状态与降档上限
         serial = self._require_serial()
         if not serial:
             return
@@ -1314,6 +1355,100 @@ class App(tk.Tk):
     def stop_control(self) -> None:
         self.backend.stop_scrcpy()
         self._refresh_control_label()
+
+    # ------------------------------------------------------------------ 自动流畅模式（自适应码率）
+    def _abr_reset_session(self) -> None:
+        """新投屏会话开始时清空自适应码率的统计状态与降档上限。"""
+        self._abr_rtt_hist.clear()
+        self._abr_slow_streak = 0
+        self._abr_fast_streak = 0
+        self._abr_ceiling = ""
+        self._abr_last_restart = 0.0
+        self._abr_busy = False
+
+    def _abr_check(self) -> None:
+        """自适应码率检测（在设备轮询线程中调用）：无线投屏运行中时按 RTT 均值决定是否降/升档。
+
+        守卫条件：开关开启、scrcpy 存活、当前设备为无线（serial 含 ":"）、码率在阶梯内、
+        没有正在进行的重启。任意条件不满足则本周期完全不动作。
+        """
+        if not bool(self.cfg.get("adaptive_bitrate", True)):
+            return
+        proc = self.backend.proc
+        if proc is None or proc.poll() is not None:
+            return
+        serial = str(self.selected_serial or "")
+        if ":" not in serial:
+            return  # 仅无线（ip:port）设备参与自适应
+        if self._abr_busy:
+            return
+        cur = str(self.cfg.get("video_bit_rate", "4M"))
+        if cur not in ABR_LADDER:
+            return  # 自定义码率完全不动作
+        ip = serial.split(":", 1)[0]
+        rtt = core.ping_rtt(ip)
+        if rtt is None:
+            return
+        self._abr_rtt_hist.append(rtt)
+        if len(self._abr_rtt_hist) > 3:
+            self._abr_rtt_hist.pop(0)
+        if len(self._abr_rtt_hist) < 3:
+            return  # 样本不足，先积累最近 3 次
+        avg = sum(self._abr_rtt_hist) / len(self._abr_rtt_hist)
+        if avg > 60:
+            self._abr_slow_streak += 1
+            self._abr_fast_streak = 0
+        elif avg < 25:
+            self._abr_fast_streak += 1
+            self._abr_slow_streak = 0
+        else:
+            self._abr_slow_streak = 0
+            self._abr_fast_streak = 0
+        idx = ABR_LADDER.index(cur)  # 0 = 最高码率，值越大码率越低
+        # 连续 2 次均值 > 60ms：降一档，并把降档前档位记为升档上限
+        if avg > 60 and self._abr_slow_streak >= 2 and idx < len(ABR_LADDER) - 1:
+            self._abr_ceiling = ABR_LADDER[idx]
+            self._abr_slow_streak = 0
+            self._abr_rtt_hist.clear()
+            self._abr_apply(ABR_LADDER[idx + 1], down=True)
+            return
+        # 连续 6 次均值 < 25ms：升一档，但不超过降档前档位
+        if avg < 25 and self._abr_fast_streak >= 6 and idx > 0:
+            min_idx = ABR_LADDER.index(self._abr_ceiling) if self._abr_ceiling in ABR_LADDER else 0
+            if idx - 1 >= min_idx:
+                self._abr_fast_streak = 0
+                self._abr_rtt_hist.clear()
+                self._abr_apply(ABR_LADDER[idx - 1], down=False)
+
+    def _abr_apply(self, target: str, down: bool) -> None:
+        """写入新码率并重启用同 serial 的投屏（30 秒内最多重启一次；在新线程执行避免阻塞轮询）。"""
+        now = time.monotonic()
+        if now - self._abr_last_restart < 30:
+            return
+        self._abr_busy = True
+        self._abr_last_restart = now
+        serial = self.selected_serial
+        old = str(self.cfg.get("video_bit_rate", "4M"))
+        self.cfg["video_bit_rate"] = target
+        self._save_config()
+        if down:
+            self._log(f"网络较慢，码率已自动降至 {target}（原 {old}）", "WARN")
+        else:
+            self._log(f"网络恢复良好，码率已自动升至 {target}（原 {old}）", "OK")
+
+        def work():
+            try:
+                self.backend.stop_scrcpy()
+                time.sleep(1.0)  # 等待旧进程完全退出后再以新码率拉起
+                if serial:
+                    self.backend.start_scrcpy(serial, read_only=self._ctrl_read_only)
+            except Exception as e:
+                self.backend.log(f"自适应码率重启投屏失败: {e}", "ERROR")
+            finally:
+                self._abr_busy = False
+            self.ui_q.put(self._refresh_control_label)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def screenshot(self) -> None:
         serial = self._require_serial()
@@ -1668,6 +1803,18 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def optimize_wifi_power_save(self) -> None:
+        """一键关闭 Wi-Fi 网卡省电（后端会弹出 UAC 授权；后台线程执行避免卡界面）。"""
+
+        def work():
+            try:
+                self.backend.disable_wifi_power_save_elevated()
+            except Exception as e:
+                self.backend.log(f"优化网卡省电设置失败: {e}", "ERROR")
+
+        threading.Thread(target=work, daemon=True).start()
+        self._log("已弹出管理员授权窗口（UAC），确认后生效；稍后可重跑环境自检确认")
+
     def export_diagnostics(self) -> None:
         serial = self._diag_serial()
         existing = self._diag_text
@@ -1936,6 +2083,8 @@ Ctrl+C / X / V = 复制 / 剪切 / 粘贴    Alt+F = 全屏
 - 报 INJECT_EVENTS：开启「USB 调试（安全设置）」并重启手机。
 - 连上黑屏：降画质档位、编码器切 h264，确认手机已解锁。
 - 无线投屏卡顿：优先切「流畅」档；编码器选 h265（同画质更省带宽，不支持时自动回落 h264）；手机与电脑尽量连同一路由的 5GHz Wi-Fi，电脑走有线网更稳；程序已默认关闭 adb 的 mDNS 扫描（旧 adb server 需重启后生效）。
+- 无线投屏偶发卡顿：可在控制页开「自动流畅模式」，网络差时自动降码率、恢复后自动升回；也可运行环境自检查看电脑 Wi-Fi 频段与网卡省电状态。
+- 手机开热点、电脑连上后点「连接手机热点」可直连手机（不经路由器），适合路由器拥堵或不在同一网络时使用。
 - 中文粘贴异常：在 config.json 将 legacy_paste 设为 true（或改用手机输入法）。
 - 提示找不到 adb / scrcpy：到「设备与工具」点「一键准备 / 更新工具链」，或运行环境自检。
 """

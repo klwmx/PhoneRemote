@@ -97,6 +97,7 @@ DEFAULT_CONFIG = {
     "legacy_paste": False,
     "clipboard_autosync": True,
     "record_on_start": False,
+    "adaptive_bitrate": True,       # 网络差时自动降码率，恢复后自动升回
     # 守护
     "watchdog_enabled": True,
     "watchdog_interval": 10,        # 秒，最小 5
@@ -146,6 +147,36 @@ def safe_float(value, default: float) -> float:
         return float(str(value).strip())
     except Exception:
         return float(default)
+
+
+# ---------------------------------------------------------------------------
+# RTT 测量（网络质量检测）
+# ---------------------------------------------------------------------------
+_PING_RTT_RE = re.compile(r"(?:平均|Average|时间|time)\s*[=<]?\s*(\d+)\s*ms", re.IGNORECASE)
+
+
+def parse_ping_output(text: str) -> float | None:
+    """从 Windows ping 输出解析往返延迟（毫秒）；无匹配返回 None。"""
+    m = _PING_RTT_RE.search(str(text or ""))
+    return float(m.group(1)) if m else None
+
+
+def ping_rtt(ip: str, timeout_ms: int = 1500) -> float | None:
+    """对目标 IP 发送一次 ping 并解析往返延迟（毫秒）；失败返回 None。"""
+    try:
+        p = subprocess.run(
+            ["ping", "-n", "1", "-w", str(safe_int(timeout_ms, 1500, 1)), ip],
+            capture_output=True, timeout=3, creationflags=NO_WINDOW,
+        )
+    except Exception:
+        return None
+    raw = p.stdout or b""
+    # Windows 中文系统 ping 输出为 GBK 编码，包含"平均"等关键字
+    try:
+        text = raw.decode("gbk")
+    except (UnicodeDecodeError, LookupError):
+        text = raw.decode("utf-8", errors="replace")
+    return parse_ping_output(text)
 
 
 # ---------------------------------------------------------------------------
